@@ -1,0 +1,36 @@
+# .NET
+bin/
+obj/
+artifacts/
+*.user
+*.suo
+.vs/
+TestResults/
+
+# Node
+node_modules/
+
+# Generated DuckDB-WASM bundle (npm run build:duckdb)
+src/Client/wwwroot/lib/duckdb/
+
+# Data files: never commit Parquet or DuckDB files
+*.parquet
+*.duckdb
+*.duckdb.wal
+*.db
+
+# Test output
+test-results/
+playwright-report/
+tests/browser/.measurements/
+
+# Secrets and local settings
+secrets.json
+.env
+.env.*
+appsettings.*.local.json
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store

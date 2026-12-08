@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk.BlazorWebAssembly">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>EncryptedOpfs.Client</RootNamespace>
+    <AssemblyName>EncryptedOpfs.Client</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.Components.WebAssembly" Version="10.0.15" />
+    <PackageReference Include="Microsoft.AspNetCore.Components.WebAssembly.DevServer" Version="10.0.15" PrivateAssets="all" />
+  </ItemGroup>
+
+  <!-- DuckDB-WASM is self-hosted from wwwroot/lib/duckdb, which is generated and gitignored. -->
+  <Target Name="CheckDuckDbBundle" BeforeTargets="Build" Condition="!Exists('wwwroot/lib/duckdb/duckdb-eh.wasm')">
+    <Warning Text="DuckDB-WASM is not bundled yet, so the demo page cannot load data. Run 'npm ci' and then 'npm run build:duckdb' in the repository root (see README)." />
+  </Target>
+
+</Project>

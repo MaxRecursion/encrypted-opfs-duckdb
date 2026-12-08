@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: '1'
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install npm packages
+        run: npm ci
+
+      - name: Bundle DuckDB-WASM (self-hosted, no CDN)
+        run: npm run build:duckdb
+
+      - name: Build
+        run: dotnet build EncryptedOpfs.slnx -c Release
+
+      - name: Server tests
+        run: >
+          dotnet test tests/Server.Tests -c Release --no-build
+          --logger "trx;LogFileName=server-tests.trx"
+          --results-directory tests/browser/.measurements
+
+      # The tests use Microsoft Edge when it is installed (it is on ubuntu-latest), otherwise Chromium.
+      - name: Install Playwright browser
+        run: npx playwright install --with-deps chromium
+
+      - name: Browser tests
+        env:
+          CI: 'true'
+        run: npm run test:browser
+
+      - name: Results in the job summary
+        if: success()
+        run: npm run results && cat docs/results.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload test report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-report
+          path: |
+            playwright-report/
+            tests/browser/.measurements/
+          retention-days: 14

@@ -1,0 +1,547 @@
+@page "/"
+@using System.Globalization
+@using System.Text.Json
+@inject HttpClient Http
+@inject IJSRuntime JS
+@implements IAsyncDisposable
+
+<PageTitle>Encrypted Parquet in OPFS, decrypted by DuckDB</PageTitle>
+
+<header class="top" data-testid="header">
+    <p class="eyebrow">Proof of concept · synthetic data</p>
+    <h1>Encrypted Parquet in OPFS, decrypted by DuckDB</h1>
+    <p class="lede">
+        The server encrypts the Parquet file itself (Parquet modular encryption, written by DuckDB). The browser
+        stores the download in the Origin Private File System exactly as it arrives, and DuckDB-WASM decrypts the
+        pages it reads while it queries. There is no crypto code in the client.
+    </p>
+    <p class="meta" data-testid="env">
+        DuckDB-WASM @(duckDbVersion ?? (terminated ? "terminated" : "starting…")) · file <code>@FileName</code> · OPFS
+    </p>
+</header>
+
+@if (error is not null)
+{
+    <div class="alert" role="alert" data-testid="error">@error</div>
+}
+
+<section class="card" data-testid="section-signin">
+    <div class="card-head">
+        <h2><span class="step">1</span> Sign in</h2>
+        <span class="badge badge-warn" title="Two fake users and a signed cookie. Not real authentication.">DEMO ONLY</span>
+    </div>
+    <p class="note">DEMO ONLY: two fake users and a signed cookie, no password. A real app uses its identity provider; the server only needs a stable user id to derive the key from.</p>
+    @if (user is null)
+    {
+        <div class="actions">
+            <button class="btn" data-testid="signin-alice" disabled="@busy" @onclick='() => SignIn("alice")'>Sign in as alice</button>
+            <button class="btn" data-testid="signin-bob" disabled="@busy" @onclick='() => SignIn("bob")'>Sign in as bob</button>
+        </div>
+    }
+    else
+    {
+        <div class="actions">
+            <span class="who">Signed in as <strong data-testid="signed-in-as">@user</strong></span>
+            <button class="btn btn-quiet" data-testid="signout" disabled="@busy" @onclick="SignOut">Sign out</button>
+        </div>
+        <p class="hint">Sign out terminates DuckDB (<code>db.terminate()</code>), which is the only way to drop the key. The encrypted file stays in OPFS.</p>
+    }
+</section>
+
+<section class="card" data-testid="section-load">
+    <div class="card-head">
+        <h2><span class="step">2</span> Load data</h2>
+        @if (load is not null)
+        {
+            <span class="badge @(load.Hit ? "badge-hit" : "badge-miss")" data-testid="load-status">@(load.Hit ? "File in OPFS" : "Downloaded")</span>
+        }
+    </div>
+    <p class="note">If OPFS has a file this user's key can read, use it. Otherwise download the encrypted file, write it to OPFS as is, register it with DuckDB, add the key with <code>PRAGMA add_parquet_key</code> and create the view, so app SQL stays <code>FROM ledger</code>.</p>
+    <div class="actions">
+        <button class="btn btn-primary" data-testid="load-button" disabled="@(busy || user is null)" @onclick="LoadData">Load data</button>
+        @if (user is null)
+        {
+            <span class="hint">Sign in first.</span>
+        }
+    </div>
+    @if (load is not null)
+    {
+        @if (!load.Hit && load.MissReason is not null)
+        {
+            <p class="hint" data-testid="miss-reason">Not using the file in OPFS: <code>@FirstLine(load.MissReason)</code></p>
+        }
+        <dl class="timings" data-testid="load-timings">
+            <div><dt>Key: fetch</dt><dd>@Ms(load.KeyFetchMs)</dd></div>
+            <div><dt>Key: PRAGMA</dt><dd>@Ms(load.KeyAddMs)</dd></div>
+            @if (load.Hit)
+            {
+                <div><dt>Register + view + footer</dt><dd>@Ms(load.OpenMs)</dd></div>
+            }
+            else
+            {
+                <div><dt>Download (@Mb(load.DownloadBytes))</dt><dd>@Ms(load.DownloadMs)</dd></div>
+                <div><dt>Write to OPFS as is</dt><dd>@Ms(load.WriteMs)</dd></div>
+                <div><dt>Register + view + footer</dt><dd>@Ms(load.RegisterMs)</dd></div>
+            }
+            <div class="total"><dt>Total</dt><dd data-testid="load-total-ms">@Ms(load.TotalMs)</dd></div>
+        </dl>
+        @if (check is not null)
+        {
+            <p class="check @(check.Matches ? "ok" : "bad")" data-testid="load-check">
+                @check.Rows.ToString("N0", CultureInfo.InvariantCulture) rows, total @Money(check.Total):
+                @(check.Matches ? "matches the server's totals" : "does NOT match the server's totals")
+            </p>
+        }
+    }
+</section>
+
+<section class="card" data-testid="section-query">
+    <div class="card-head"><h2><span class="step">3</span> Query: two modes</h2></div>
+    <p class="note">The same SQL both ways: totals by currency and the top 10 accounts; one column (<code>SUM(amount)</code>); all six columns.</p>
+    <div class="grid2 modes">
+        <div class="mode" data-testid="mode-inplace">
+            <h3>In place</h3>
+            <p class="hint">Queries the encrypted file through the view. Every query decrypts the pages it reads, in WebAssembly.</p>
+            <div class="actions">
+                <button class="btn" data-testid="run-inplace" disabled="@(busy || load is null)" @onclick="() => RunQueries(InPlace)">Run in place</button>
+            </div>
+            @if (inPlace is not null)
+            {
+                <dl class="timings compact" data-testid="inplace-timings">
+                    <div><dt>Totals + top 10</dt><dd data-testid="inplace-aggregate-ms">@Ms(inPlace.AggregateMs)</dd></div>
+                    <div><dt>One column</dt><dd data-testid="inplace-one-ms">@Ms(inPlace.OneColumnMs)</dd></div>
+                    <div><dt>All columns</dt><dd data-testid="inplace-all-ms">@Ms(inPlace.AllColumnsMs)</dd></div>
+                </dl>
+            }
+        </div>
+        <div class="mode" data-testid="mode-memory">
+            <h3>Load into memory once</h3>
+            <p class="hint"><code>CREATE TABLE AS</code> decrypts everything once. Later queries read DuckDB's in-memory copy, and the plaintext stays in memory until sign-out.</p>
+            <div class="actions">
+                <button class="btn" data-testid="load-memory" disabled="@(busy || load is null)" @onclick="LoadIntoMemory">Load into memory</button>
+                <button class="btn" data-testid="run-memory" disabled="@(busy || memoryLoadMs is null)" @onclick="() => RunQueries(InMemory)">Run in memory</button>
+            </div>
+            @if (memoryLoadMs is not null)
+            {
+                <p class="hint" data-testid="memory-load">Loaded in <strong data-testid="memory-load-ms">@Ms(memoryLoadMs.Value)</strong> · DuckDB memory <strong data-testid="memory-mb">@Mb(memoryBytes)</strong></p>
+            }
+            @if (inMemory is not null)
+            {
+                <dl class="timings compact" data-testid="memory-timings">
+                    <div><dt>Totals + top 10</dt><dd data-testid="memory-aggregate-ms">@Ms(inMemory.AggregateMs)</dd></div>
+                    <div><dt>One column</dt><dd data-testid="memory-one-ms">@Ms(inMemory.OneColumnMs)</dd></div>
+                    <div><dt>All columns</dt><dd data-testid="memory-all-ms">@Ms(inMemory.AllColumnsMs)</dd></div>
+                </dl>
+            }
+        </div>
+    </div>
+    @if (inPlace is not null && inMemory is not null)
+    {
+        <p class="check @(SameResults ? "ok" : "bad")" data-testid="modes-match">@(SameResults ? "Both modes returned the same results." : "The two modes returned DIFFERENT results.")</p>
+    }
+    @if (lastRun is not null)
+    {
+        <div class="grid2">
+            <table data-testid="currency-table">
+                <caption>Totals by currency</caption>
+                <thead><tr><th>Currency</th><th class="num">Entries</th><th class="num">Total</th></tr></thead>
+                <tbody>
+                    @foreach (var row in lastRun.ByCurrency.Rows)
+                    {
+                        <tr><td>@row[0]</td><td class="num">@Count(row[1])</td><td class="num">@Money(row[2].GetString())</td></tr>
+                    }
+                </tbody>
+            </table>
+            <table data-testid="accounts-table">
+                <caption>Top 10 accounts</caption>
+                <thead><tr><th>Account</th><th class="num">Entries</th><th class="num">Total</th></tr></thead>
+                <tbody>
+                    @foreach (var row in lastRun.TopAccounts.Rows)
+                    {
+                        <tr><td>@row[0]</td><td class="num">@Count(row[1])</td><td class="num">@Money(row[2].GetString())</td></tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    }
+</section>
+
+<section class="card" data-testid="section-disk">
+    <div class="card-head"><h2><span class="step">4</span> What's on disk</h2></div>
+    <p class="note">The raw bytes of the file in OPFS. With an encrypted footer, the schema, column names and statistics are encrypted along with the data.</p>
+    <div class="actions">
+        <button class="btn" data-testid="disk-button" disabled="@(busy || user is null)" @onclick="InspectDisk">Inspect OPFS</button>
+    </div>
+    @if (disk is not null && disk.Exists)
+    {
+        <div class="table-wrap">
+            <table class="disk" data-testid="disk-table">
+                <tbody>
+                    <tr><th>File</th><td><code>@disk.Name</code></td></tr>
+                    <tr><th>Size</th><td data-testid="disk-size">@disk.Size.ToString("N0", CultureInfo.InvariantCulture) bytes</td></tr>
+                    <tr><th>First 16 bytes</th><td><code class="hex" data-testid="disk-hex">@disk.HeadHex</code></td></tr>
+                    <tr><th>Starts / ends with</th><td data-testid="disk-magic"><code>@disk.Head</code> / <code>@disk.Tail</code></td></tr>
+                    <tr><th>Plain Parquet magic <code>PAR1</code></th><td data-testid="disk-par1">@(disk.Par1 ? "Yes" : "No")</td></tr>
+                    <tr><th>Readable account ids <code>ACC-…</code></th><td class="@(disk.AccountIds == 0 ? "ok" : "bad")" data-testid="disk-text">@Readable(disk)</td></tr>
+                    <tr><th>Readable column names</th><td class="@(disk.ColumnNames is { Length: > 0 } ? "bad" : "ok")" data-testid="disk-columns">@Columns(disk)</td></tr>
+                    <tr><th>Same bytes as the download</th><td data-testid="disk-same">@(sameAsDownload ? "Yes: stored exactly as downloaded" : "No")</td></tr>
+                    <tr><th>DuckDB without the key</th><td data-testid="disk-nokey"><code>@withoutKey</code></td></tr>
+                </tbody>
+            </table>
+        </div>
+    }
+    else if (disk is not null)
+    {
+        <p class="hint" data-testid="disk-empty">No file in OPFS yet. Load the data first.</p>
+    }
+</section>
+
+<section class="card" data-testid="section-tamper">
+    <div class="card-head"><h2><span class="step">5</span> Tamper</h2></div>
+    <p class="note">Flip one bit in the middle of the file, as if someone had edited it (dropFile, flip, register again). Every page is authenticated with AES-GCM, but DuckDB only checks the pages it reads, so only queries that read the damaged column fail. Each column is then read on its own.</p>
+    <div class="actions">
+        <button class="btn btn-danger" data-testid="tamper-button" disabled="@(busy || load is null)" @onclick="Tamper">Flip one bit</button>
+    </div>
+    @if (tamper is not null)
+    {
+        <p class="hint" data-testid="tamper-status">Flipped one bit in byte @tamper.Offset.ToString("N0", CultureInfo.InvariantCulture) of @tamper.Size.ToString("N0", CultureInfo.InvariantCulture) (0x@(tamper.Before.ToString("x2")) → 0x@(tamper.After.ToString("x2"))). Refresh to download a clean copy.</p>
+    }
+    @if (columns is not null)
+    {
+        <div class="table-wrap">
+            <table class="columns" data-testid="tamper-table">
+                <thead><tr><th>Column</th><th>Reading every value</th></tr></thead>
+                <tbody>
+                    @foreach (var c in columns)
+                    {
+                        <tr data-testid="column-@c.Column"><td><code>@c.Column</code></td><td class="@(c.Ok ? "ok" : "bad")">@(c.Ok ? "Reads" : c.Error)</td></tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    }
+</section>
+
+<section class="card" data-testid="section-refresh">
+    <div class="card-head"><h2><span class="step">6</span> Refresh</h2></div>
+    <p class="note">DuckDB holds a lock on the registered file, so writing to it fails. To replace it with a fresh download: <code>dropFile</code>, overwrite, register again.</p>
+    <div class="actions">
+        <button class="btn" data-testid="refresh-button" disabled="@(busy || load is null)" @onclick="Refresh">Refresh</button>
+    </div>
+    @if (refresh is not null)
+    {
+        <p class="hint" data-testid="refresh-lock">Writing while registered: <code>@(lockError ?? "allowed")</code></p>
+        <dl class="timings" data-testid="refresh-timings">
+            <div><dt>Download (@Mb(refresh.DownloadBytes))</dt><dd>@Ms(refresh.DownloadMs)</dd></div>
+            <div><dt>dropFile</dt><dd>@Ms(refresh.DropMs)</dd></div>
+            <div><dt>Overwrite</dt><dd>@Ms(refresh.WriteMs)</dd></div>
+            <div><dt>Register + view + footer</dt><dd>@Ms(refresh.RegisterMs)</dd></div>
+            <div class="total"><dt>Total</dt><dd data-testid="refresh-total-ms">@Ms(refresh.TotalMs)</dd></div>
+        </dl>
+    }
+</section>
+
+<section class="card" data-testid="section-log">
+    <div class="card-head"><h2>Activity</h2></div>
+    <ol class="log" data-testid="log">
+        @foreach (var entry in log.AsEnumerable().Reverse())
+        {
+            <li class="log-@entry.Kind"><time>@entry.At.ToString("HH:mm:ss", CultureInfo.InvariantCulture)</time> @entry.Message</li>
+        }
+    </ol>
+</section>
+
+<footer class="foot">
+    <p>Source: <a href="https://github.com/MaxRecursion/encrypted-opfs-duckdb">github.com/MaxRecursion/encrypted-opfs-duckdb</a> · MIT ·
+        The Web Crypto version: <a href="https://github.com/MaxRecursion/encrypted-opfs-webcrypto">encrypted-opfs-webcrypto</a></p>
+</footer>
+
+@code {
+    private const string FileName = "ledger.parquet";
+    private const string FileUrl = "api/ledger.parquet";
+    private const string KeyUrl = "api/parquet-key";
+    private const string InPlace = "ledger";         // the view over the encrypted file
+    private const string InMemory = "ledger_memory"; // CREATE TABLE AS SELECT * FROM ledger
+
+    private IJSObjectReference? duckDb;
+    private IJSObjectReference? tools;
+    private string? duckDbVersion;
+    private bool terminated;
+    private string? user;
+    private bool busy;
+    private string? error;
+
+    private OpenResult? load;
+    private CheckResult? check;
+    private QueryRun? inPlace;
+    private QueryRun? inMemory;
+    private QueryRun? lastRun;
+    private double? memoryLoadMs;
+    private long memoryBytes;
+    private DiskReport? disk;
+    private bool sameAsDownload;
+    private string? withoutKey;
+    private FlipResult? tamper;
+    private ColumnCheck[]? columns;
+    private RefreshResult? refresh;
+    private string? lockError;
+    private readonly List<LogEntry> log = [];
+
+    private bool SameResults => inPlace is not null && inMemory is not null && inPlace.Fingerprint == inMemory.Fingerprint;
+
+    protected override async Task OnInitializedAsync()
+    {
+        var me = await Http.GetFromJsonAsync<Me>("api/demo/me");
+        user = me?.Name;
+        Log(user is null ? "Ready. Sign in to start." : $"Signed in as {user} (cookie from an earlier visit). The key is fetched when you load the data.");
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender) return;
+        try
+        {
+            duckDbVersion = await (await GetDuckDbAsync()).InvokeAsync<string>("init");
+        }
+        catch (Exception e)
+        {
+            error = $"DuckDB-WASM did not start: {e.Message}. Did you run npm run build:duckdb?";
+        }
+        StateHasChanged();
+    }
+
+    private Task SignIn(string name) => Run(async () =>
+    {
+        (await Http.PostAsync($"api/demo/sign-in/{name}", null)).EnsureSuccessStatusCode();
+        user = name;
+        ResetResults();
+        if (terminated)
+        {
+            duckDbVersion = await (await GetDuckDbAsync()).InvokeAsync<string>("init");
+            terminated = false;
+        }
+        Log($"Signed in as {name} (demo only).");
+    });
+
+    private Task SignOut() => Run(async () =>
+    {
+        await (await GetDuckDbAsync()).InvokeVoidAsync("terminate");
+        duckDbVersion = null;
+        terminated = true;
+        (await Http.PostAsync("api/demo/sign-out", null)).EnsureSuccessStatusCode();
+        Log($"Signed out {user}: DuckDB terminated, so the key is gone. The encrypted file stays in OPFS.");
+        user = null;
+        ResetResults();
+    });
+
+    private Task LoadData() => Run(async () =>
+    {
+        ResetResults();
+        var db = await GetDuckDbAsync();
+        duckDbVersion ??= await db.InvokeAsync<string>("init");
+
+        load = await db.InvokeAsync<OpenResult>("openLedger", new { name = FileName, fileUrl = FileUrl, keyUrl = KeyUrl, view = InPlace });
+        if (load.Hit)
+            Log($"Opened {FileName} from OPFS in {Ms(load.OpenMs)} (total {Ms(load.TotalMs)}).", "hit");
+        else
+        {
+            if (load.MissReason is not null && !load.MissReason.StartsWith("No file", StringComparison.Ordinal))
+                Log($"The file in OPFS can't be read with {user}'s key: {FirstLine(load.MissReason)}", "error");
+            Log($"Downloaded {Mb(load.DownloadBytes)} in {Ms(load.DownloadMs)} and wrote it to OPFS as is in {Ms(load.WriteMs)} (total {Ms(load.TotalMs)}).", "miss");
+        }
+        await CheckTotalsAsync();
+    });
+
+    private Task RunQueries(string source) => Run(async () =>
+    {
+        var byCurrency = await Query($"""
+            SELECT currency, COUNT(*) AS entries, CAST(SUM(amount) AS VARCHAR) AS total
+            FROM {source} GROUP BY currency ORDER BY currency
+            """);
+        var topAccounts = await Query($"""
+            SELECT account, COUNT(*) AS entries, CAST(SUM(amount) AS VARCHAR) AS total
+            FROM {source} GROUP BY account ORDER BY SUM(amount) DESC, account LIMIT 10
+            """);
+        var one = await Query($"SELECT CAST(SUM(amount) AS VARCHAR) AS total FROM {source}");
+        var all = await Query($"""
+            SELECT COUNT(*) AS n, SUM(entry_id) AS ids, MAX(posting_date) AS last_date, MAX(account) AS max_account,
+                   MAX(cost_center) AS max_cc, MAX(currency) AS max_currency, CAST(SUM(amount) AS VARCHAR) AS total
+            FROM {source}
+            """);
+        string fingerprint = JsonSerializer.Serialize(new object[] { byCurrency.Rows, topAccounts.Rows, one.Rows, all.Rows });
+        var run = new QueryRun(byCurrency, topAccounts, byCurrency.Ms + topAccounts.Ms, one.Ms, all.Ms, fingerprint);
+        lastRun = run;
+        string mode;
+        if (source == InPlace) { inPlace = run; mode = "In place"; }
+        else { inMemory = run; mode = "In memory"; }
+        Log($"{mode}: totals + top 10 in {Ms(run.AggregateMs)}, one column in {Ms(run.OneColumnMs)}, all columns in {Ms(run.AllColumnsMs)}.");
+    });
+
+    private Task LoadIntoMemory() => Run(async () =>
+    {
+        var db = await GetDuckDbAsync();
+        memoryLoadMs = await db.InvokeAsync<double>("loadIntoMemory", new { view = InPlace, table = InMemory });
+        var mem = await Query("SELECT CAST(COALESCE(SUM(memory_usage_bytes), 0) AS BIGINT) AS bytes FROM duckdb_memory()");
+        memoryBytes = mem.Rows[0][0].GetInt64();
+        inMemory = null;
+        Log($"Loaded into memory once (CREATE TABLE AS) in {Ms(memoryLoadMs.Value)}. DuckDB memory: {Mb(memoryBytes)}.");
+    });
+
+    private Task InspectDisk() => Run(async () =>
+    {
+        var t = await GetToolsAsync();
+        disk = await t.InvokeAsync<DiskReport>("inspect", FileName);
+        if (!disk.Exists)
+        {
+            Log("No file in OPFS yet.");
+            return;
+        }
+        sameAsDownload = await t.InvokeAsync<bool>("sameAsDownload", FileName, FileUrl);
+        withoutKey = duckDbVersion is null ? "DuckDB is not running." : await t.InvokeAsync<string>("readWithoutKey", FileName);
+        Log($"On disk: {FileName} starts and ends with \"{disk.Head}\", {disk.AccountIds:N0} readable account ids, {disk.ColumnNames?.Length ?? 0} readable column names.");
+    });
+
+    private Task Tamper() => Run(async () =>
+    {
+        var t = await GetToolsAsync();
+        await (await GetDuckDbAsync()).InvokeVoidAsync("dropMemoryTable", InMemory);
+        memoryLoadMs = null;
+        inMemory = null;
+        tamper = await t.InvokeAsync<FlipResult?>("flipOneBit", FileName);
+        if (tamper is null)
+        {
+            Log("No file in OPFS yet.");
+            return;
+        }
+        Log($"Tampered: flipped one bit in byte {tamper.Offset:N0} of {FileName}.", "error");
+        columns = await t.InvokeAsync<ColumnCheck[]>("checkColumns", InPlace);
+        var failed = columns.Where(c => !c.Ok).Select(c => c.Column).ToArray();
+        Log(failed.Length == 0
+            ? "Every column still reads: the flipped bit was not in a page any of them read."
+            : $"Columns that fail: {string.Join(", ", failed)}. The other {columns.Length - failed.Length} still read.", failed.Length == 0 ? "info" : "error");
+    });
+
+    private Task Refresh() => Run(async () =>
+    {
+        var db = await GetDuckDbAsync();
+        lockError = await (await GetToolsAsync()).InvokeAsync<string?>("tryWriteWhileRegistered", FileName);
+        await db.InvokeVoidAsync("dropMemoryTable", InMemory);
+        memoryLoadMs = null;
+        inMemory = null;
+        refresh = await db.InvokeAsync<RefreshResult>("refreshLedger", new { name = FileName, fileUrl = FileUrl, view = InPlace });
+        tamper = null;
+        columns = null;
+        Log($"Refreshed: writing while registered gave {lockError ?? "no error"}; dropFile, overwrite and register again took {Ms(refresh.TotalMs)}.");
+        await CheckTotalsAsync();
+    });
+
+    private async Task CheckTotalsAsync()
+    {
+        var result = await Query($"SELECT COUNT(*) AS n, CAST(SUM(amount) AS VARCHAR) AS total FROM {InPlace}");
+        var summary = await Http.GetFromJsonAsync<LedgerSummary>("api/ledger/summary");
+        long rows = result.Rows[0][0].GetInt64();
+        string? total = result.Rows[0][1].GetString();
+        check = new CheckResult(rows, total, summary is not null && rows == summary.Rows && total == summary.TotalAmount);
+        if (!check.Matches) Log("Query results do not match the server's totals.", "error");
+    }
+
+    private async Task Run(Func<Task> action)
+    {
+        if (busy) return;
+        busy = true;
+        error = null;
+        try
+        {
+            await action();
+        }
+        catch (Exception e)
+        {
+            error = FirstLine(e.Message);
+            Log($"Error: {error}", "error");
+        }
+        finally
+        {
+            busy = false;
+        }
+    }
+
+    private async Task<QueryResult> Query(string sql) =>
+        await (await GetDuckDbAsync()).InvokeAsync<QueryResult>("query", sql);
+
+    private async Task<IJSObjectReference> GetDuckDbAsync() =>
+        duckDb ??= await JS.InvokeAsync<IJSObjectReference>("import", "./js/duckdbOpfs.js");
+
+    private async Task<IJSObjectReference> GetToolsAsync() =>
+        tools ??= await JS.InvokeAsync<IJSObjectReference>("import", "./js/demoTools.js");
+
+    private void ResetResults()
+    {
+        load = null;
+        check = null;
+        inPlace = inMemory = lastRun = null;
+        memoryLoadMs = null;
+        memoryBytes = 0;
+        disk = null;
+        withoutKey = null;
+        tamper = null;
+        columns = null;
+        refresh = null;
+        lockError = null;
+    }
+
+    private void Log(string message, string kind = "info") => log.Add(new LogEntry(DateTime.Now, message, kind));
+
+    private static string FirstLine(string message) => message.Split('\n')[0].Trim();
+
+    private static string Ms(double ms) => ms >= 100
+        ? $"{ms.ToString("N0", CultureInfo.InvariantCulture)} ms"
+        : $"{ms.ToString("0.0", CultureInfo.InvariantCulture)} ms";
+
+    private static string Mb(long bytes) => $"{(bytes / 1024d / 1024d).ToString("0.0", CultureInfo.InvariantCulture)} MB";
+
+    private static string Money(string? value) =>
+        decimal.TryParse(value, NumberStyles.Number, CultureInfo.InvariantCulture, out var d)
+            ? d.ToString("N2", CultureInfo.InvariantCulture)
+            : value ?? "";
+
+    private static string Count(JsonElement value) =>
+        value.ValueKind == JsonValueKind.Number ? value.GetInt64().ToString("N0", CultureInfo.InvariantCulture) : value.ToString();
+
+    private static string Readable(DiskReport r) => r.AccountIds == 0
+        ? "None"
+        : $"{r.AccountIds.ToString("N0", CultureInfo.InvariantCulture)}, e.g. {r.FirstAccountId}";
+
+    private static string Columns(DiskReport r) => r.ColumnNames is { Length: > 0 } ? string.Join(", ", r.ColumnNames) : "None";
+
+    public async ValueTask DisposeAsync()
+    {
+        if (duckDb is not null) await duckDb.DisposeAsync();
+        if (tools is not null) await tools.DisposeAsync();
+    }
+
+    private sealed record Me(string? Name);
+
+    private sealed record OpenResult(
+        bool Hit, string? MissReason, double KeyFetchMs, double KeyAddMs, double OpenMs, double DownloadMs, long DownloadBytes,
+        double WriteMs, double RegisterMs, double TotalMs);
+
+    private sealed record RefreshResult(long DownloadBytes, double DownloadMs, double DropMs, double WriteMs, double RegisterMs, double TotalMs);
+
+    private sealed record CheckResult(long Rows, string? Total, bool Matches);
+
+    private sealed record QueryResult(string[] Columns, JsonElement[][] Rows, double Ms);
+
+    private sealed record QueryRun(QueryResult ByCurrency, QueryResult TopAccounts, double AggregateMs, double OneColumnMs, double AllColumnsMs, string Fingerprint);
+
+    private sealed record DiskReport(
+        string Name, bool Exists, long Size, string? HeadHex, string? Head, string? Tail, bool Par1,
+        int AccountIds, string? FirstAccountId, string[]? ColumnNames);
+
+    private sealed record FlipResult(long Offset, int Before, int After, long Size);
+
+    private sealed record ColumnCheck(string Column, bool Ok, string? Error);
+
+    private sealed record LedgerSummary(long Rows, string TotalAmount);
+
+    private sealed record LogEntry(DateTime At, string Message, string Kind);
+}

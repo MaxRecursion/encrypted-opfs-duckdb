@@ -1,0 +1,22 @@
+{
+  "name": "encrypted-opfs-duckdb",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Encrypted Parquet in OPFS for a Blazor WebAssembly app, using Parquet modular encryption: the server encrypts, DuckDB-WASM decrypts while it queries.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build:duckdb": "node scripts/build-duckdb.mjs",
+    "test:browser": "playwright test -c tests/browser",
+    "results": "node scripts/write-results.mjs"
+  },
+  "devDependencies": {
+    "@duckdb/duckdb-wasm": "1.33.1-dev57.0",
+    "@playwright/test": "1.65.2",
+    "@types/node": "22.19.3",
+    "esbuild": "0.28.2"
+  }
+}
