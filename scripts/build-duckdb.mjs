@@ -1,6 +1,6 @@
 // Bundles DuckDB-WASM into src/Client/wwwroot/lib/duckdb so the app needs no CDN.
 //
-//   npm ci && npm run build:duckdb
+//   npm ci && npm run build:duckdb [-- path/to/wwwroot/lib/duckdb]
 //
 // Output (gitignored, regenerate after a fresh clone or a version bump):
 //   duckdb.mjs                   ES module with AsyncDuckDB (apache-arrow bundled in)
@@ -14,20 +14,20 @@
 
 import { build } from 'esbuild';
 import { createHash } from 'node:crypto';
-import { copyFile, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
 // The DuckDB version inside @duckdb/duckdb-wasm 1.33.1-dev57.0, and the parquet extension built for it.
 const DUCKDB_VERSION = 'v1.5.4';
-const EXTENSIONS = {
-    parquet: '4845705bbd69fc9ad52878d96a505c73cae4a6c509822079cc2413e5eb437f95',
-};
+const PARQUET_SHA256 = '4845705bbd69fc9ad52878d96a505c73cae4a6c509822079cc2413e5eb437f95';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const pkgDir = path.join(root, 'node_modules', '@duckdb', 'duckdb-wasm');
 const dist = path.join(pkgDir, 'dist');
-const out = path.join(root, 'src', 'Client', 'wwwroot', 'lib', 'duckdb');
+const out = process.argv[2]
+    ? path.resolve(process.argv[2])
+    : path.join(root, 'src', 'Client', 'wwwroot', 'lib', 'duckdb');
 
 const { version } = JSON.parse(await readFile(path.join(pkgDir, 'package.json'), 'utf8'));
 const pinned = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8')).devDependencies['@duckdb/duckdb-wasm'];
@@ -36,8 +36,21 @@ if (version !== pinned) {
     process.exit(1);
 }
 
-await rm(out, { recursive: true, force: true });
-await mkdir(out, { recursive: true });
+const extension = `${DUCKDB_VERSION}/wasm_eh/parquet.duckdb_extension.wasm`;
+const extensionPath = path.join(out, 'extensions', extension);
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+const cached = await readFile(extensionPath).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+});
+if (!cached || sha256(cached) !== PARQUET_SHA256) {
+    const url = `https://extensions.duckdb.org/${extension}`;
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`Download failed: ${url} (${response.status})`);
+    const bytes = Buffer.from(await response.arrayBuffer());
+    if (sha256(bytes) !== PARQUET_SHA256) throw new Error(`Unexpected SHA-256 for ${url}`);
+    await mkdir(path.dirname(extensionPath), { recursive: true });
+    await writeFile(extensionPath, bytes);
+}
 
 await build({
     entryPoints: [path.join(root, 'scripts', 'duckdb-entry.mjs')],
@@ -55,28 +68,7 @@ for (const file of ['duckdb-browser-eh.worker.js', 'duckdb-eh.wasm']) {
     await copyFile(path.join(dist, file), path.join(out, file));
 }
 
-const extensionDir = path.join(out, 'extensions', DUCKDB_VERSION, 'wasm_eh');
-await mkdir(extensionDir, { recursive: true });
-const extensionFiles = [];
-for (const [name, sha256] of Object.entries(EXTENSIONS)) {
-    const url = `https://extensions.duckdb.org/${DUCKDB_VERSION}/wasm_eh/${name}.duckdb_extension.wasm`;
-    const response = await fetch(url);
-    if (!response.ok) {
-        console.error(`Download failed: ${url} (${response.status})`);
-        process.exit(1);
-    }
-    const bytes = Buffer.from(await response.arrayBuffer());
-    const actual = createHash('sha256').update(bytes).digest('hex');
-    if (actual !== sha256) {
-        console.error(`${url} has SHA-256 ${actual}, expected ${sha256}. Not using it.`);
-        process.exit(1);
-    }
-    const file = path.join('extensions', DUCKDB_VERSION, 'wasm_eh', `${name}.duckdb_extension.wasm`);
-    await writeFile(path.join(out, file), bytes);
-    extensionFiles.push(file);
-}
-
-for (const file of ['duckdb.mjs', 'duckdb-browser-eh.worker.js', 'duckdb-eh.wasm', ...extensionFiles]) {
+for (const file of ['duckdb.mjs', 'duckdb-browser-eh.worker.js', 'duckdb-eh.wasm', `extensions/${extension}`]) {
     const { size } = await stat(path.join(out, file));
     console.log(`${file.padEnd(28)} ${(size / 1024 / 1024).toFixed(1).padStart(6)} MB`);
 }

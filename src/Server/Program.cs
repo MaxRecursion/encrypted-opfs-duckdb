@@ -42,8 +42,8 @@ app.MapGet("/api/ledger.parquet", async (System.Security.Claims.ClaimsPrincipal 
         string? userId = ParquetKeyEndpoints.GetStableUserId(user);
         if (string.IsNullOrEmpty(userId))
             return Results.Forbid();
-        EncryptedExtract extract = await extracts.GetAsync(userId);
-        return Results.Bytes(extract.Bytes, "application/vnd.apache.parquet");
+        string path = await extracts.GetPathAsync(userId);
+        return Results.File(File.OpenRead(path), "application/vnd.apache.parquet");
     })
     .RequireAuthorization()
     .WithNoStore();

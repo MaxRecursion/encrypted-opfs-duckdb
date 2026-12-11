@@ -92,8 +92,7 @@ public sealed partial class LedgerSource : IDisposable
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(rows);
 
-        string dir = Path.Combine(Path.GetTempPath(), "encrypted-opfs-duckdb", Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(dir);
+        string dir = Directory.CreateTempSubdirectory("encrypted-opfs-duckdb-").FullName;
         string plainPath = Path.Combine(dir, "ledger-plain.parquet");
 
         var random = new Random(seed);

@@ -64,7 +64,7 @@ export class Profile {
         });
         page.on('pageerror', e => this.errors.push(`pageerror: ${e.message}`));
         await page.goto('/');
-        await expect(page.getByTestId('env')).toContainText('DuckDB-WASM v1.', { timeout: 60_000 });
+        await expect(page.getByTestId('env')).toContainText('DuckDB-WASM on demand', { timeout: 60_000 });
         this.page = page;
         return page;
     }

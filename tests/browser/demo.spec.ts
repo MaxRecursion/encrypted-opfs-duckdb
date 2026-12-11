@@ -48,12 +48,14 @@ test('the demo page end to end: download, reopen, both query modes, disk, tamper
         await expect(page.getByTestId('signed-in-as')).toHaveText('alice');
         const alicesKey = await key(page);
         const summary = await ledgerSummary(page);
+        expect(profile.requests.filter(url => new URL(url).pathname.startsWith('/lib/duckdb/'))).toEqual([]);
         timings.firstLoad = await load(page, 'Downloaded');
+        await expect(page.getByTestId('env')).toContainText('DuckDB-WASM v1.');
         await expect(page.getByTestId('miss-reason')).toContainText('No file in OPFS yet.');
 
         // A new app session (reload: DuckDB and the key are gone, the cookie isn't) opens the file in OPFS.
         await page.reload();
-        await expect(page.getByTestId('env')).toContainText('DuckDB-WASM v1.');
+        await expect(page.getByTestId('env')).toContainText('DuckDB-WASM on demand');
         await expect(page.getByTestId('signed-in-as')).toHaveText('alice');
         timings.reopen = await load(page, 'File in OPFS');
 
@@ -110,6 +112,12 @@ test('the demo page end to end: download, reopen, both query modes, disk, tamper
         timings.switchUser = await load(page, 'Downloaded');
         await expect(page.getByTestId('miss-reason')).toContainText(AES_TAG);
         timings.switchUserReopen = await load(page, 'File in OPFS');
+
+        // Blazor replaces the page component on navigation, but the JS module still owns the worker.
+        await page.evaluate(() => (window as any).Blazor.navigateTo('/not-found'));
+        await page.getByRole('link', { name: 'Go back to it.' }).click();
+        await expect(page.getByTestId('signed-in-as')).toHaveText('bob');
+        expect(await page.evaluate(async () => (await import('/js/duckdbOpfs.js')).getDb() !== null)).toBe(true);
 
         // Sign out terminates DuckDB: no instance, no key, and the server won't hand out a key.
         await page.getByTestId('signout').click();

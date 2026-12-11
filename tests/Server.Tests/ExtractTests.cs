@@ -106,14 +106,17 @@ public sealed class ExtractTests(TestServer server) : IClassFixture<TestServer>,
     }
 
     [Fact]
-    public async Task Extract_is_encrypted_once_per_user_and_cached()
+    public async Task Concurrent_requests_stream_the_same_cached_file()
     {
-        byte[] alice1 = await server.ExtractAsync("alice");
-        byte[] alice2 = await server.ExtractAsync("alice");
-        byte[] bob = await server.ExtractAsync("bob");
+        await using var fresh = new TestServer();
+        using var alice = await fresh.ClientAsync("alice");
+        const string url = "/api/ledger.parquet";
+        byte[][] responses = await Task.WhenAll(alice.GetByteArrayAsync(url), alice.GetByteArrayAsync(url));
+        Assert.Equal(responses[0], responses[1]); // Encrypting twice would produce different nonces.
+        Assert.NotEqual(responses[0], await fresh.ExtractAsync("bob"));
 
-        Assert.Equal(alice1, alice2);  // the same bytes: served from the cache, not encrypted again (nonces are random)
-        Assert.NotEqual(alice1, bob);
+        string path = await fresh.Services.GetRequiredService<LedgerExtracts>().GetPathAsync(DemoAuth.Users["alice"]);
+        Assert.Equal(responses[0], await File.ReadAllBytesAsync(path));
     }
 
     [Fact]

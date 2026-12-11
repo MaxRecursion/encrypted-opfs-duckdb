@@ -238,6 +238,57 @@ test.describe('encrypted Parquet in OPFS, decrypted by DuckDB-WASM', () => {
         expect(profile.errors).toEqual([]);
     });
 
+    test('an interrupted refresh preserves the current ledger and a retry replaces it', async ({ profile }) => {
+        const page = await profile.open();
+        await signIn(page, 'alice');
+
+        const result = await page.evaluate(async open => {
+            const glue = await import('/js/duckdbOpfs.js');
+            await glue.openLedger(open);
+            const totals = async () => (await glue.query('SELECT COUNT(*), CAST(SUM(amount) AS VARCHAR) FROM ledger')).rows[0];
+            const before = await totals();
+
+            const originalFetch = window.fetch;
+            const interruptedUrl = '/interrupted.parquet';
+            let queuedTotals: ReturnType<typeof totals> | undefined;
+            window.fetch = async (input, init) => {
+                const url = new URL(input instanceof Request ? input.url : input, location.href);
+                if (url.pathname !== interruptedUrl) return originalFetch(input, init);
+                const response = new Response(new ReadableStream<Uint8Array>({
+                    start(controller) { controller.enqueue(new Uint8Array([1, 2, 3, 4])); },
+                    pull(controller) {
+                        // The old file is unregistered while the replacement is streaming.
+                        queuedTotals = totals();
+                        controller.error(new Error('Transfer interrupted'));
+                    },
+                }, { highWaterMark: 0 })); // Fail when the consumer asks for the second chunk.
+                response.arrayBuffer = async () => { throw new Error('Buffered the entire response'); };
+                return response;
+            };
+            let failure: string;
+            try {
+                failure = await glue.refreshLedger({ ...open, fileUrl: interruptedUrl })
+                    .then(() => 'succeeded', (e: Error) => e.message);
+            } finally {
+                window.fetch = originalFetch;
+            }
+
+            const afterFailure = await queuedTotals;
+            const retried = await glue.refreshLedger({ ...open, fileUrl: '/api/testing/ledger-changed.parquet' });
+            return {
+                before, failure, afterFailure, afterRetry: await totals(),
+                bytes: retried.downloadBytes, size: await glue.fileSize(open.name),
+            };
+        }, OPEN);
+
+        expect(result.failure).toBe('Transfer interrupted');
+        expect(result.before[0]).toBe(1_000_000);
+        expect(result.afterFailure).toEqual(result.before);
+        expect(result.afterRetry[0]).toBe(900_000);
+        expect(result.bytes).toBe(result.size);
+        expect(profile.errors).toEqual([]);
+    });
+
     test('the key lives in the DuckDB instance: shared by its connections, dropped by terminate()', async ({ profile }) => {
         const page = await profile.open();
         await signIn(page, 'alice');

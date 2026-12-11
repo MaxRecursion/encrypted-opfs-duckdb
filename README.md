@@ -24,7 +24,7 @@ DuckDB's memory once took 282 ms, after which the same query ran in 32 ms ([all 
 - [Results](#results)
 - [Screenshots](#screenshots)
 - [Limits](#limits)
-- [Adding it to your own app](#adding-it-to-your-own-app)
+- [Step-by-step guide for an existing Blazor app](docs/blazor-integration.md)
 
 ## Design
 
@@ -59,10 +59,12 @@ sequenceDiagram
    `COPY … TO 'x.parquet' (FORMAT parquet, ENCRYPTION_CONFIG {footer_key: 'k'})`, in a fresh in-memory DuckDB
    database for each job, so the key is gone when the job ends. The result starts and ends with `PARE`
    instead of `PAR1`: the footer (schema, column names, statistics) and every page are encrypted with
-   AES-GCM. It is encrypted once per user and key version and then served from memory.
+   AES-GCM. The server keeps the encrypted file in its private temporary directory and streams it on
+   subsequent requests. Concurrent requests for the same user and key version share the encryption job.
    ([Ledger.cs](src/Server/Ledger.cs), [LedgerExtracts.cs](src/Server/LedgerExtracts.cs))
-3. **The browser stores what it downloaded.** The bytes go into OPFS unchanged. No browser-side encryption,
-   no file format of its own, no IVs to manage.
+3. **The browser streams the response into OPFS.** The first load pipes the encrypted response body directly
+   to an OPFS writable stream. This avoids allocating a file-sized JavaScript buffer. On a cache hit, the
+   browser reuses the local extract and fetches a fresh key. The demo starts DuckDB when the user first chooses **Load data**.
 4. **DuckDB decrypts while it queries.** The file is registered with
    `registerFileHandle(name, handle, DuckDBDataProtocol.BROWSER_FSACCESS, true)`, the key is added with
    `PRAGMA add_parquet_key`, and a view keeps app SQL at `FROM ledger`:
@@ -176,7 +178,8 @@ Then open http://localhost:5091.
 - `npm run build:duckdb` bundles `@duckdb/duckdb-wasm` 1.33.1-dev57.0 (DuckDB 1.5.4) with esbuild into
   `src/Client/wwwroot/lib/duckdb`, copies the worker and the `.wasm` file next to it, and downloads the
   parquet extension for DuckDB 1.5.4 from `extensions.duckdb.org`, checking its SHA-256. The output is
-  generated, so it is gitignored: run the step again after a fresh clone.
+  generated and gitignored. Repeat builds reuse the extension after checking its digest. To build into an
+  existing Blazor app, run `npm run build:duckdb -- /path/to/YourApp/wwwroot/lib/duckdb`.
 - The server uses DuckDB.NET.Data.Full 1.5.6.1 (DuckDB 1.5.6), which has parquet built in.
 - The `MasterSecret` lives in `dotnet user-secrets`, outside the repository. The server refuses to start
   without one. On Windows without `openssl`, generate it in PowerShell:
@@ -199,7 +202,7 @@ behind. Two test-only endpoints, off by default, serve a plaintext control file 
 | Suite | Checks |
 |---|---|
 | Server (28) | The key endpoint: 401 without sign-in; base64 text of 32 bytes with `no-store`; the same key for the same user; different keys for different users; a `Version` bump changes the key; the key equals an independent HKDF-SHA256 (checked against the RFC 5869 vectors); forged cookies and unknown users rejected; startup fails without a secret. The extract: `PARE` at both ends and no readable text; alice's file read with alice's key matches the plaintext file and the totals row for row; bob's key fails with the AES tag error; no key fails; cached per user; a version bump gives a file the old key can't read; the job's key is gone with its database; a key that isn't base64 never reaches the SQL; parquet is built into the server's DuckDB; `no-store` everywhere; test endpoints off by default. Server encryption timings |
-| Glue (12) | Written to OPFS byte for byte; every query matches a plaintext control; `registerOPFSFileName`; no key: nothing readable, not even the schema; bob's key on alice's file; a flipped bit breaks only the damaged column; the lock and the refresh, on two connections; keys shared by connections and dropped by `terminate()`; key validation and no key in the console; DuckDB-WASM won't write encrypted Parquet; no per-column keys; a restarted browser opens the file from OPFS |
+| Glue (13) | Written to OPFS byte for byte; every query matches a plaintext control; `registerOPFSFileName`; no key: nothing readable, not even the schema; bob's key on alice's file; a flipped bit breaks only the damaged column; the lock and the refresh, on two connections; interrupted transfers and retries; keys shared by connections and dropped by `terminate()`; key validation and no key in the console; DuckDB-WASM won't write encrypted Parquet; no per-column keys; a restarted browser opens the file from OPFS |
 | Disk (2) | No plaintext and no key anywhere in the profile after a load, both query modes and a reload, with a positive control |
 | Performance (1) | In place, loaded once, a plain OPFS file and a plain buffer; one column against all; median of 3 |
 | End to end (1) | The demo page: download, reopen, both query modes, what's on disk, tamper, refresh, switch user, sign out, and no request to another origin |
@@ -211,7 +214,7 @@ CI runs the build, the server tests and the browser tests on `ubuntu-latest`
 
 Measured on a Mac mini (Apple M4, 10 cores, 16 GB), macOS 27.2.1, Chromium 159.0.8154.6 (headless,
 Playwright 1.65.2), DuckDB-WASM 1.33.1-dev57.0 (DuckDB 1.5.4) in the browser, DuckDB.NET 1.5.6.1 (DuckDB
-1.5.6) on the server, .NET 10.0.404, on 2026-12-08. Medians of 3. Full tables and every run:
+1.5.6) on the server, .NET 10.0.404, on 2026-12-08, before the streaming and deferred-startup changes. Medians of 3. Full tables and every run:
 [docs/results.md](docs/results.md).
 
 | 1,000,000 rows | Encrypted, in place | Encrypted, loaded once | Plain OPFS file |
@@ -261,8 +264,9 @@ One flipped bit breaks only the column it lands in:
 - **One key per file.** DuckDB doesn't support per-column keys yet (`column_keys` is "not yet implemented"),
   so the footer key encrypts everything.
 - **The key is a string in SQL.** It can't be wiped, and any code that logs SQL would leak it.
-- **The server encrypts one copy per user and key version** and keeps it in memory. With many users, store
-  the encrypted files instead.
+- **The server caches one encrypted file per user and key version on disk.** The sample deletes its
+  temporary directory at graceful shutdown. A long-running deployment needs a disk budget and an
+  eviction policy that accounts for active downloads.
 - **No offline start.** The key comes from the server once per session.
 - **The demo sign-in is fake** (marked DEMO ONLY in code and UI). A real app uses its identity provider; the
   key endpoint only needs a stable user id claim.
@@ -273,23 +277,10 @@ One flipped bit breaks only the column it lands in:
 
 ## Adding it to your own app
 
-1. **Server.** Copy [ParquetKeyEndpoints.cs](src/Server/ParquetKeyEndpoints.cs), set the namespace, and
-   store a `ParquetKey:MasterSecret` (base64 of 32 random bytes) in your secrets store. In `Program.cs`:
-   `builder.Services.AddParquetKey(builder.Configuration);` and `app.MapParquetKey();`. Every node behind
-   the load balancer needs the same secret.
-2. **Encrypt the extract on the server.** In a fresh DuckDB database per job (`Data Source=:memory:` in
-   DuckDB.NET): `PRAGMA add_parquet_key('k', '<the user's key>')`, then
-   `COPY (<your query>) TO '<file>' (FORMAT parquet, ENCRYPTION_CONFIG {footer_key: 'k'})`. Serve it with
-   `.RequireAuthorization().WithNoStore()`. See [Ledger.cs](src/Server/Ledger.cs) and
-   [LedgerExtracts.cs](src/Server/LedgerExtracts.cs).
-3. **Client.** Copy [duckdbOpfs.js](src/Client/wwwroot/js/duckdbOpfs.js) to `wwwroot/js/` and
-   [scripts/build-duckdb.mjs](scripts/build-duckdb.mjs) with its entry file, and serve DuckDB-WASM and the
-   parquet extension from your app. Call `openLedger({ name, fileUrl, keyUrl })`, then query `FROM ledger`.
-   Call `refreshLedger(...)` when the data changes and `terminate()` on sign-out.
-4. **Keep the key out of logs.** Use `VoidLogger`, don't log SQL anywhere in your app, and keep
-   `/api/parquet-key` out of request and response logging on the server.
-5. **Choose a query mode.** Query the view when queries are few or touch few columns; `loadIntoMemory()`
-   when the same data is queried often and the plaintext may live in memory for the session.
+Follow the [Blazor integration guide](docs/blazor-integration.md) to wire the endpoints into your existing
+authentication, publish the browser assets, query an extract from a Razor component, and handle refresh
+and sign-out. The walkthrough includes a 10,000-row fixture so you can verify the wiring before
+connecting your own data.
 
 ## License
 

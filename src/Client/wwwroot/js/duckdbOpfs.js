@@ -24,146 +24,161 @@ const BASE64_KEY = /^[A-Za-z0-9+/]{43}=$/; // exactly 32 bytes
 
 let db = null;   // AsyncDuckDB
 let conn = null; // its connection
-let starting = null;
+let version = null;
 const registered = new Set(); // OPFS files DuckDB holds open (and locked)
 
-/** Starts DuckDB once. Safe to call repeatedly. Returns the DuckDB version, e.g. "v1.5.4". */
-export function init() {
-    starting ??= start().catch(e => { starting = null; throw e; });
-    return starting;
+// A refresh briefly releases the file lock. Queue app operations so another query, open or
+// sign-out cannot run halfway through it. Diagnostics using the low-level exports manage their own order.
+let pending = Promise.resolve();
+function serialized(operation) {
+    return (...args) => {
+        const result = pending.then(() => operation(...args));
+        pending = result.then(() => {}, () => {});
+        return result;
+    };
 }
 
+/** Starts DuckDB once. Safe to call repeatedly. Returns the DuckDB version, e.g. "v1.5.4". */
+export const init = serialized(start);
+
 async function start() {
+    if (db) return version;
     const base = new URL('../lib/duckdb/', import.meta.url);
     const worker = new Worker(new URL('duckdb-browser-eh.worker.js', base));
-    // VoidLogger: DuckDB-WASM's loggers record the SQL of every query, and the key is in the SQL.
+    // VoidLogger keeps SQL containing the key out of the query log.
     const instance = new duckdb.AsyncDuckDB(new duckdb.VoidLogger(), worker);
-    await instance.instantiate(new URL('duckdb-eh.wasm', base).href);
-    const connection = await instance.connect();
-    // DuckDB-WASM fetches the parquet extension on first use, from extensions.duckdb.org by default.
-    // Load the copy this app serves (npm run build:duckdb) instead, so nothing comes from elsewhere.
-    await connection.query(`SET custom_extension_repository = '${new URL('extensions', base).href}'`);
-    await connection.query('LOAD parquet');
-    // As in the Web Crypto proof of concept: no second copy of file data in DuckDB's external file
-    // cache, so a refreshed file under the same name is always read again.
-    await connection.query('SET GLOBAL enable_external_file_cache = false');
-    db = instance;
-    conn = connection;
-    return (await conn.query('SELECT version() AS v')).toArray()[0].v;
+    try {
+        await instance.instantiate(new URL('duckdb-eh.wasm', base).href);
+        const connection = await instance.connect();
+        await connection.query(`SET custom_extension_repository = '${new URL('extensions', base).href}'`);
+        await connection.query('LOAD parquet');
+        // Always re-read a refreshed file, even when its name stays the same.
+        await connection.query('SET GLOBAL enable_external_file_cache = false');
+        version = (await connection.query('SELECT version() AS v')).toArray()[0].v;
+        conn = connection;
+        db = instance;
+        return version;
+    } catch (error) {
+        await instance.terminate();
+        throw error;
+    }
 }
 
 /**
- * Opens the user's ledger: the file already in OPFS if this user's key can read it, otherwise a fresh
- * download, written to OPFS as is. Afterwards `SELECT ... FROM <view>` works. Returns what happened, timed.
+ * Opens the user's ledger from OPFS when its footer can be decrypted, otherwise downloads it.
+ * On a miss, downloadMs measures the wait for response headers and writeMs covers the body transfer
+ * through the OPFS commit. Both openLedger and refreshLedger report the actual bytes stored.
  */
-export async function openLedger({ name, fileUrl, keyUrl, view = 'ledger' }) {
-    await init();
+export const openLedger = serialized(async ({ name, fileUrl, keyUrl, view = 'ledger' }) => {
+    await start();
     const t0 = performance.now();
-    let mark = t0;
-    const lap = () => { const now = performance.now(), ms = now - mark; mark = now; return ms; };
-    const result = { hit: false, missReason: null, keyFetchMs: 0, keyAddMs: 0, openMs: 0, downloadMs: 0, downloadBytes: 0, writeMs: 0, registerMs: 0, totalMs: 0 };
-
     const key = await fetchKey(keyUrl);
-    result.keyFetchMs = lap();
+    const keyFetchMs = performance.now() - t0;
+    const keyStart = performance.now();
     await addKeyText(key);
-    result.keyAddMs = lap();
+    const keyAddMs = performance.now() - keyStart;
 
-    await unregister(name); // opening again in the same session: release the file first
+    const openStart = performance.now();
+    let missReason = 'No file in OPFS yet.';
+    await unregister(name);
     if (await fileSize(name) > 0) {
         await register(name);
         try {
-            // Creating the view reads the footer, so another user's file or a rotated key fails right here.
+            // Binding read_parquet authenticates the encrypted footer.
             await createView(name, view);
-            await conn.query(`SELECT COUNT(*) FROM ${view}`);
-            result.hit = true;
-        } catch (e) {
-            result.missReason = e.message; // e.g. another user's file: "Computed AES tag differs from read AES tag"
+            return {
+                hit: true, missReason: null, keyFetchMs, keyAddMs, openMs: performance.now() - openStart,
+                downloadMs: 0, downloadBytes: 0, writeMs: 0, registerMs: 0, totalMs: performance.now() - t0
+            };
+        } catch (error) {
+            missReason = error.message;
             await unregister(name);
         }
-        result.openMs = lap();
-    } else {
-        result.missReason = 'No file in OPFS yet.';
     }
 
-    if (!result.hit) {
-        const bytes = await download(fileUrl);
-        result.downloadMs = lap();
-        result.downloadBytes = bytes.length;
-        await writeFile(name, bytes);
-        result.writeMs = lap();
-        await register(name);
-        await createView(name, view);
-        await conn.query(`SELECT COUNT(*) FROM ${view}`);
-        result.registerMs = lap();
-    }
+    const openMs = performance.now() - openStart;
+    const transfer = await replaceFromServer(name, fileUrl, view);
+    return { hit: false, missReason, keyFetchMs, keyAddMs, openMs, ...transfer, totalMs: performance.now() - t0 };
+});
 
-    result.totalMs = performance.now() - t0;
-    return result;
-}
-
-/**
- * Replaces the file with a fresh download. The registered file is locked, so: drop it, overwrite it,
- * register it again. The view reads the new file on its next query.
- */
-export async function refreshLedger({ name, fileUrl, view = 'ledger' }) {
-    await init();
+/** Downloads a fresh extract and rebinds the view to the replacement OPFS file. */
+export const refreshLedger = serialized(async ({ name, fileUrl, view = 'ledger' }) => {
+    await start();
     const t0 = performance.now();
-    const bytes = await download(fileUrl);
+    const transfer = await replaceFromServer(name, fileUrl, view);
+    return { ...transfer, totalMs: performance.now() - t0 };
+});
+
+async function replaceFromServer(name, url, view) {
+    const t0 = performance.now();
+    const response = await fetchExtract(url);
+    if (!response.body) throw new Error('The extract response has no body.');
     const downloadMs = performance.now() - t0;
 
-    let t = performance.now();
+    const root = await navigator.storage.getDirectory();
+    const handle = await root.getFileHandle(name, { create: true });
+    const dropStart = performance.now();
+    const wasRegistered = registered.has(name);
     await unregister(name);
-    const dropMs = performance.now() - t;
+    const dropMs = performance.now() - dropStart;
 
-    t = performance.now();
-    await writeFile(name, bytes);
-    const writeMs = performance.now() - t;
+    const writeStart = performance.now();
+    try {
+        // pipeTo closes the writable on success and aborts on a transfer error. OPFS commits on close.
+        await response.body.pipeTo(await handle.createWritable());
+    } catch (error) {
+        if (wasRegistered) await registerHandle(name, handle);
+        throw error;
+    }
+    const downloadBytes = (await handle.getFile()).size;
+    const writeMs = performance.now() - writeStart;
 
-    t = performance.now();
-    await register(name);
-    await createView(name, view);
-    await conn.query(`SELECT COUNT(*) FROM ${view}`);
-    const registerMs = performance.now() - t;
-
-    return { downloadBytes: bytes.length, downloadMs, dropMs, writeMs, registerMs, totalMs: performance.now() - t0 };
+    const registerStart = performance.now();
+    await registerHandle(name, handle);
+    try {
+        await createView(name, view);
+    } catch (error) {
+        await unregister(name);
+        throw error;
+    }
+    return { downloadBytes, downloadMs, dropMs, writeMs, registerMs: performance.now() - registerStart };
 }
 
 /**
  * Decrypts everything once into an in-memory table: later queries on `table` read DuckDB's own
  * columnar copy instead of decrypting again. The plaintext then lives in DuckDB's memory, not on disk.
  */
-export async function loadIntoMemory({ view = 'ledger', table = 'ledger_memory' } = {}) {
+export const loadIntoMemory = serialized(async ({ view = 'ledger', table = 'ledger_memory' } = {}) => {
     const t0 = performance.now();
     await conn.query(`CREATE OR REPLACE TABLE ${table} AS SELECT * FROM ${view}`);
     return performance.now() - t0;
-}
+});
 
 /** Drops the in-memory copy, if there is one. */
-export async function dropMemoryTable(table = 'ledger_memory') {
+export const dropMemoryTable = serialized(async (table = 'ledger_memory') => {
     if (conn) await conn.query(`DROP TABLE IF EXISTS ${table}`);
-}
+});
 
 /** Shuts DuckDB down: the only way to drop the key. Call on sign-out. The file stays in OPFS, encrypted. */
-export async function terminate() {
-    const instance = db;
-    db = conn = starting = null;
+export const terminate = serialized(async () => {
+    if (db) await db.terminate();
+    db = conn = version = null;
     registered.clear();
-    if (instance) await instance.terminate();
-}
+});
 
 /**
  * Runs SQL on the app's connection. Returns { columns, rows, ms } with rows as arrays of plain
  * JSON values (BIGINT becomes a number when it fits, otherwise a string), ready for .NET interop.
  * Cast DECIMAL columns to VARCHAR in the SQL to keep them exact.
  */
-export async function query(sql) {
+export const query = serialized(async sql => {
     const t0 = performance.now();
     const table = await conn.query(sql);
     const ms = performance.now() - t0;
     const columns = table.schema.fields.map(f => f.name);
     const rows = table.toArray().map(row => columns.map(c => plain(row[c])));
     return { columns, rows, ms };
-}
+});
 
 // ---- The steps, for apps that need them one by one -------------------------------------------
 
@@ -188,14 +203,19 @@ async function addKeyText(key) {
 /** Registers the OPFS file with DuckDB. DuckDB keeps a sync access handle open: the file is locked until dropFile. */
 export async function register(name) {
     const handle = await (await navigator.storage.getDirectory()).getFileHandle(name);
+    await registerHandle(name, handle);
+}
+
+async function registerHandle(name, handle) {
     await db.registerFileHandle(name, handle, duckdb.DuckDBDataProtocol.BROWSER_FSACCESS, true);
     registered.add(name);
 }
 
 /** Releases the file and its lock (dropFile). Queries on the view fail until it is registered again. */
 export async function unregister(name) {
-    if (!registered.delete(name)) return;
+    if (!registered.has(name)) return;
     await db.dropFile(name);
+    registered.delete(name);
 }
 
 /** The view app SQL uses. Creating it reads (and decrypts) the footer; every query decrypts the pages it reads. */
@@ -205,9 +225,14 @@ export async function createView(name, view = 'ledger') {
 
 /** Downloads the encrypted file. The response is no-store, so the browser keeps no copy in its HTTP cache. */
 export async function download(url) {
+    const response = await fetchExtract(url);
+    return new Uint8Array(await response.arrayBuffer());
+}
+
+async function fetchExtract(url) {
     const response = await fetch(url, { credentials: 'same-origin', cache: 'no-store' });
     if (!response.ok) throw new Error(`Download failed: ${response.status}`);
-    return new Uint8Array(await response.arrayBuffer());
+    return response;
 }
 
 /** Writes the bytes to OPFS exactly as they are. Throws NoModificationAllowedError while DuckDB has the file registered. */
