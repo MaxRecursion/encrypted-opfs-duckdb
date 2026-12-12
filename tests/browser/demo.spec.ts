@@ -87,6 +87,8 @@ test('the demo page end to end: download, reopen, both query modes, disk, tamper
         // Tamper: one flipped bit breaks only the column it lands in.
         await page.getByTestId('tamper-button').click();
         await expect(page.getByTestId('tamper-status')).toContainText('Flipped one bit');
+        for (const id of ['load-check', 'currency-table', 'memory-load', 'disk-table'])
+            await expect(page.getByTestId(id)).toHaveCount(0);
         const rows = page.getByTestId('tamper-table').locator('tbody tr');
         await expect(rows).toHaveCount(6);
         const cells = await rows.locator('td:nth-child(2)').allTextContents();
@@ -143,4 +145,26 @@ test('the demo page end to end: download, reopen, both query modes, disk, tamper
     } finally {
         await profile.close();
     }
+});
+
+test('sign-out interrupts a stalled refresh and the next session reopens the previous file', async ({ profile }) => {
+    const page = await profile.open();
+    await page.getByTestId('signin-alice').click();
+    await load(page, 'Downloaded');
+
+    const stalled = '**/api/ledger.parquet';
+    await page.route(stalled, () => { /* Keep this request open until sign-out cancels it. */ });
+    const request = page.waitForRequest(stalled);
+    await page.getByTestId('refresh-button').click();
+    await request;
+    await page.getByTestId('signout').click({ timeout: 5000 });
+    await expect(page.getByTestId('env')).toContainText('terminated', { timeout: 5000 });
+    await expect(page.getByTestId('load-check')).toHaveCount(0);
+    await expect(page.getByTestId('error')).toHaveCount(0);
+    expect((await page.request.get('/api/parquet-key')).status()).toBe(401);
+    await page.unroute(stalled);
+
+    await page.getByTestId('signin-alice').click();
+    await load(page, 'File in OPFS');
+    expect(profile.errors).toEqual([]);
 });

@@ -17,6 +17,7 @@
 //     app.MapParquetKey();
 //     app.MapGet("/api/your-parquet-endpoint", ...).RequireAuthorization().WithNoStore();
 
+using System.Buffers.Text;
 using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
@@ -46,22 +47,20 @@ public sealed class ParquetKeys(IOptions<ParquetKeyOptions> options)
     /// <summary>The user's 32-byte key as base64: 44 characters, ready for PRAGMA add_parquet_key.</summary>
     public string DeriveBase64(string userId)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(userId);
         ParquetKeyOptions o = options.Value;
         byte[] secret = Convert.FromBase64String(o.MasterSecret);
-        byte[] key = HKDF.DeriveKey(
-            HashAlgorithmName.SHA256,
-            ikm: secret,
-            outputLength: 32,
-            salt: null,
-            info: Encoding.UTF8.GetBytes($"parquet-modular-encryption|v{o.Version}|{userId}"));
+        Span<byte> key = stackalloc byte[32];
         try
         {
+            HKDF.DeriveKey(HashAlgorithmName.SHA256, secret, key, salt: default,
+                info: Encoding.UTF8.GetBytes($"parquet-modular-encryption|v{o.Version}|{userId}"));
             return Convert.ToBase64String(key);
         }
         finally
         {
-            Array.Clear(key);
-            Array.Clear(secret);
+            CryptographicOperations.ZeroMemory(key);
+            CryptographicOperations.ZeroMemory(secret);
         }
     }
 }
@@ -72,7 +71,7 @@ public static class ParquetKeyEndpoints
     {
         services.AddOptions<ParquetKeyOptions>()
             .Bind(config.GetSection(ParquetKeyOptions.SectionName))
-            .Validate(o => TryDecodeBase64(o.MasterSecret)?.Length >= 32,
+            .Validate(o => Base64.IsValid(o.MasterSecret, out int bytes) && bytes >= 32,
                 $"{ParquetKeyOptions.SectionName}:MasterSecret must be base64 of at least 32 bytes.")
             .ValidateOnStart();
         services.AddSingleton<ParquetKeys>();
@@ -85,7 +84,7 @@ public static class ParquetKeyEndpoints
         app.MapGet("/api/parquet-key", (ClaimsPrincipal user, ParquetKeys keys) =>
         {
             string? userId = GetStableUserId(user);
-            if (string.IsNullOrEmpty(userId))
+            if (string.IsNullOrWhiteSpace(userId))
                 return Results.Forbid();
 
             return Results.Text(keys.DeriveBase64(userId), "text/plain");
@@ -113,10 +112,4 @@ public static class ParquetKeyEndpoints
         ?? user.FindFirstValue("http://schemas.microsoft.com/identity/claims/objectidentifier") // same, when claims are mapped
         ?? user.FindFirstValue(ClaimTypes.NameIdentifier)
         ?? user.Identity?.Name;                                                                 // e.g. DOMAIN\user with Windows auth
-
-    private static byte[]? TryDecodeBase64(string value)
-    {
-        try { return Convert.FromBase64String(value); }
-        catch (FormatException) { return null; }
-    }
 }

@@ -5,26 +5,76 @@
 
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Security.Claims;
+using Microsoft.Extensions.Options;
 
 namespace EncryptedOpfs.Server;
+
+public static class LedgerEndpoints
+{
+    public static IServiceCollection AddEncryptedLedger(this IServiceCollection services, IConfiguration config)
+    {
+        services.AddParquetKey(config);
+        services.Configure<LedgerOptions>(config.GetSection(LedgerOptions.SectionName));
+        services.AddSingleton(sp =>
+        {
+            var options = sp.GetRequiredService<IOptions<LedgerOptions>>().Value;
+            return LedgerSource.Generate(options.Rows, options.Seed);
+        });
+        return services.AddSingleton<LedgerExtracts>();
+    }
+
+    /// <summary>Attach an app-specific export policy to the returned group to protect both endpoints.</summary>
+    public static RouteGroupBuilder MapEncryptedLedger(this IEndpointRouteBuilder app)
+    {
+        var group = app.MapGroup("");
+        group.MapParquetKey();
+        group.MapGet("/api/ledger.parquet", async (ClaimsPrincipal user, LedgerExtracts extracts) =>
+        {
+            string? userId = ParquetKeyEndpoints.GetStableUserId(user);
+            if (string.IsNullOrWhiteSpace(userId))
+                return Results.Forbid();
+
+            return Results.File(await extracts.OpenAsync(userId), "application/vnd.apache.parquet");
+        })
+        .RequireAuthorization()
+        .WithNoStore();
+        return group;
+    }
+}
 
 public sealed class LedgerExtracts(LedgerSource ledger, ParquetKeys keys, ILogger<LedgerExtracts> logger)
 {
     private readonly ConcurrentDictionary<(string UserId, int Version), Lazy<Task<string>>> _cache = new();
 
-    /// <summary>Gets the completed file path, sharing the first encryption job across concurrent requests.</summary>
+    /// <summary>For callers that need a path. Prefer OpenAsync when streaming a response.</summary>
     public async Task<string> GetPathAsync(string userId)
     {
+        using FileStream file = await OpenAsync(userId);
+        return file.Name;
+    }
+
+    /// <summary>Each caller owns its stream. Concurrent requests share only the encryption job.</summary>
+    public async Task<FileStream> OpenAsync(string userId)
+    {
         var id = (userId, keys.Version);
-        var job = _cache.GetOrAdd(id, k => new(() => Task.Run(() => Encrypt(k.UserId, k.Version))));
-        try
+        for (int attempt = 0; ; attempt++)
         {
-            return await job.Value;
-        }
-        catch
-        {
-            _cache.TryRemove(KeyValuePair.Create(id, job)); // let the next request try again
-            throw;
+            var job = _cache.GetOrAdd(id, k => new(() => Task.Run(() => Encrypt(k.UserId, k.Version))));
+            try
+            {
+                return File.OpenRead(await job.Value);
+            }
+            catch (FileNotFoundException) when (attempt == 0 && job.Value.IsCompletedSuccessfully)
+            {
+                // A temp file was removed. Evict only this job so racing callers share its replacement.
+                _cache.TryRemove(KeyValuePair.Create(id, job));
+            }
+            catch
+            {
+                _cache.TryRemove(KeyValuePair.Create(id, job));
+                throw;
+            }
         }
     }
 

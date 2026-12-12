@@ -3,18 +3,18 @@
 
 import { expect, fetchKey, Profile, saveMeasurement, scanForPlaintext, signIn, test } from './fixtures';
 
-const PLAINTEXT = [/ACC-\d{5}/, /posting_date/, /cost_center/];
+const PLAINTEXT = { account: /ACC-\d{5}/, postingDate: /posting_date/, costCenter: /cost_center/ };
 
-async function scan(profile: Profile, patterns: RegExp[]) {
+async function scan(profile: Profile, key: string) {
     await profile.close(); // flush everything to disk first
-    return scanForPlaintext(profile.dir, patterns);
+    return scanForPlaintext(profile.dir, { ...PLAINTEXT, key: new RegExp(escape(key)) });
 }
 
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
 
 test.describe('the browser profile on disk', () => {
     test('holds no plaintext and no key after a load, both query modes and a reload through the demo page', async ({ profile }) => {
-        let page = await profile.open();
+        const page = await profile.open();
         await page.getByTestId('signin-alice').click();
         await expect(page.getByTestId('signed-in-as')).toHaveText('alice');
         const key = await fetchKey(page);
@@ -30,7 +30,7 @@ test.describe('the browser profile on disk', () => {
         await expect(page.getByTestId('load-status')).toHaveText('File in OPFS');
         expect(profile.errors).toEqual([]);
 
-        const result = await scan(profile, [...PLAINTEXT, new RegExp(escape(key))]);
+        const result = await scan(profile, key);
         await saveMeasurement('disk-scan-app', { files: result.files, bytes: result.bytes, hits: result.hits });
         expect(result.files).toBeGreaterThan(0);
         expect(result.hits).toEqual([]);
@@ -46,9 +46,8 @@ test.describe('the browser profile on disk', () => {
             await window.__opfs.write('key.txt', new TextEncoder().encode(key));
         }, key);
 
-        const keyPattern = new RegExp(escape(key));
-        const result = await scan(profile, [...PLAINTEXT, keyPattern]);
+        const result = await scan(profile, key);
         await saveMeasurement('disk-scan-control', { files: result.files, bytes: result.bytes, hits: result.hits });
-        expect(result.hits.map(h => h.pattern)).toEqual(expect.arrayContaining([...PLAINTEXT, keyPattern].map(p => p.source)));
+        expect(result.hits.map(h => h.pattern)).toEqual(expect.arrayContaining([...Object.keys(PLAINTEXT), 'key']));
     });
 });

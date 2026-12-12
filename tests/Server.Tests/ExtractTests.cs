@@ -3,6 +3,8 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text;
 using DuckDB.NET.Data;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace EncryptedOpfs.Server.Tests;
@@ -20,6 +22,36 @@ public sealed class ExtractTests(TestServer server) : IClassFixture<TestServer>,
         HttpResponseMessage response = await client.GetAsync("/api/ledger.parquet");
 
         Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Host_policy_covers_both_ledger_endpoints_only()
+    {
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Configuration["ParquetKey:MasterSecret"] = Convert.ToBase64String(TestServer.MasterSecret);
+        builder.Services.AddDemoAuth();
+        builder.Services.AddAuthorization(options =>
+            options.AddPolicy("ReadLedger", policy => policy.RequireUserName("alice")));
+        builder.Services.AddEncryptedLedger(builder.Configuration);
+        builder.Services.Configure<LedgerOptions>(o => o.Rows = 10_000);
+
+        await using var app = builder.Build();
+        app.MapDemoAuth();
+        app.MapEncryptedLedger().RequireAuthorization("ReadLedger");
+        await app.StartAsync();
+
+        foreach (string user in new[] { "alice", "bob" })
+        {
+            using var client = app.GetTestClient();
+            using var signIn = await client.PostAsync($"/api/demo/sign-in/{user}", null);
+            signIn.EnsureSuccessStatusCode();
+            client.DefaultRequestHeaders.Add("Cookie", signIn.Headers.GetValues("Set-Cookie").Single().Split(';')[0]);
+            var expected = user == "alice" ? HttpStatusCode.OK : HttpStatusCode.Forbidden;
+            Assert.Equal(expected, (await client.GetAsync("/api/parquet-key")).StatusCode);
+            Assert.Equal(expected, (await client.GetAsync("/api/ledger.parquet")).StatusCode);
+            Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/demo/me")).StatusCode);
+        }
     }
 
     [Theory]
@@ -120,6 +152,26 @@ public sealed class ExtractTests(TestServer server) : IClassFixture<TestServer>,
     }
 
     [Fact]
+    public async Task Concurrent_requests_rebuild_a_missing_extract()
+    {
+        await using var fresh = new TestServer();
+        using var alice = await fresh.ClientAsync("alice");
+        var extracts = fresh.Services.GetRequiredService<LedgerExtracts>();
+        string original = await extracts.GetPathAsync(DemoAuth.Users["alice"]);
+        File.Delete(original);
+
+        const string url = "/api/ledger.parquet";
+        byte[][] responses = await Task.WhenAll(alice.GetByteArrayAsync(url), alice.GetByteArrayAsync(url));
+        string replacement = await extracts.GetPathAsync(DemoAuth.Users["alice"]);
+        Assert.NotEqual(original, replacement);
+        Assert.Equal(responses[0], responses[1]);
+        Assert.Equal(responses[0], await File.ReadAllBytesAsync(replacement));
+        string key = await fresh.KeyAsync("alice");
+        var count = ParquetFile.Query(replacement, "SELECT COUNT(*) FROM {file}", key)[0][0];
+        Assert.Equal((long)TestServer.LedgerRows, count);
+    }
+
+    [Fact]
     public async Task Version_bump_gives_a_new_extract_that_the_old_key_cannot_read()
     {
         await using var rotated = new TestServer { KeyVersion = 2 };
@@ -153,7 +205,7 @@ public sealed class ExtractTests(TestServer server) : IClassFixture<TestServer>,
         LedgerSource ledger = server.Services.GetRequiredService<LedgerSource>();
         string path = ledger.NewTempPath("never-written");
 
-        foreach (string bad in new[] { "", "abc", "x');DROP TABLE t;--", new string('A', 43) + "=" + "'", Convert.ToBase64String(new byte[16]) })
+        foreach (string bad in new[] { "", "abc", "x');DROP TABLE t;--", new string('A', 43) + "='", new string('A', 43) + "=\n", Convert.ToBase64String(new byte[16]) })
             Assert.Throws<ArgumentException>(() => ledger.WriteEncrypted(path, bad));
         Assert.False(File.Exists(path));
     }

@@ -57,16 +57,16 @@ jobs:
           CI: 'true'
         run: npm run test:browser
 
-      - name: Results in the job summary
-        if: success()
-        run: npm run results && cat docs/results.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Add measured results to the job summary and test report
+        run: |
+          npm run results
+          cp docs/results.md playwright-report/results.md
+          cat docs/results.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload test report
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: test-report
-          path: |
-            playwright-report/
-            tests/browser/.measurements/
+          path: playwright-report/
           retention-days: 14

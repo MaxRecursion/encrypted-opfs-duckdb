@@ -7,28 +7,33 @@
 // Only numbers measured by those runs go in, with the machine, OS, browser and versions next to them.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const dir = path.join(root, 'tests', 'browser', '.measurements');
-const read = name => {
+const read = (name, since = 0) => {
     const file = path.join(dir, `${name}.json`);
     if (!existsSync(file)) throw new Error(`Missing ${path.relative(root, file)}. Run the server and browser tests first.`);
+    if (statSync(file).mtimeMs < since)
+        throw new Error(`${name}.json predates the latest browser run. Run the full browser suite before generating results.`);
     return JSON.parse(readFileSync(file, 'utf8'));
 };
 const run = (cmd, args) => { try { return execFileSync(cmd, args, { encoding: 'utf8' }).trim(); } catch { return ''; } };
 
-const perf = read('perf');
-const glue = read('glue');
-const demo = read('demo');
-const tamper = read('tamper');
-const server = read('server-encryption');
-const diskApp = read('disk-scan-app');
-const diskControl = read('disk-scan-control');
 const report = read('report');
+if (report.errors.length || report.stats.unexpected || report.stats.skipped || !report.stats.expected)
+    throw new Error('Run the complete browser suite successfully before publishing measurements.');
+const started = Date.parse(report.stats.startTime);
+const perf = read('perf', started);
+const glue = read('glue', started);
+const demo = read('demo', started);
+const tamper = read('tamper', started);
+const diskApp = read('disk-scan-app', started);
+const diskControl = read('disk-scan-control', started);
+const server = read('server-encryption');
 const duckdbPkg = JSON.parse(readFileSync(path.join(root, 'node_modules', '@duckdb', 'duckdb-wasm', 'package.json'), 'utf8'));
 const playwrightPkg = JSON.parse(readFileSync(path.join(root, 'node_modules', '@playwright', 'test', 'package.json'), 'utf8'));
 
@@ -62,7 +67,9 @@ for (const s of report.suites) walk(s);
 const browserPassed = tests.filter(t => t.status === 'passed').length;
 
 const trxFile = path.join(dir, 'server-tests.trx');
-const trx = existsSync(trxFile) ? readFileSync(trxFile, 'utf8') : '';
+// A plain dotnet test run updates the timings but can leave a previous run's TRX behind.
+const serverTime = statSync(path.join(dir, 'server-encryption.json')).mtimeMs;
+const trx = existsSync(trxFile) && statSync(trxFile).mtimeMs >= serverTime ? readFileSync(trxFile, 'utf8') : '';
 const counters = trx.match(/<Counters total="(\d+)" executed="(\d+)" passed="(\d+)" failed="(\d+)"/);
 // One row per test method: theory cases are counted, not listed.
 const serverTests = Object.values([...trx.matchAll(/<UnitTestResult [^>]*testName="([^"]+)"[^>]*outcome="(\w+)"/g)]
@@ -80,7 +87,7 @@ const ms = v => v == null ? 'n/a' : v >= 1000 ? `${(v / 1000).toFixed(2)} s` : v
 const runs = xs => xs.map(x => x >= 10 ? Math.round(x) : x.toFixed(1)).join(' / ');
 const mb = b => `${(b / 1024 / 1024).toFixed(1)} MB`;
 const times = (a, b) => `${(a / b).toFixed(1)}×`;
-const date = new Date().toISOString().slice(0, 10);
+const date = report.stats.startTime.slice(0, 10);
 const browser = `${perf.browser.name} ${perf.browser.version}`;
 const headless = /Headless/.test(perf.browser.userAgent) ? 'headless' : 'headed';
 const R = perf.results;
@@ -204,7 +211,7 @@ column names \`posting_date\` and \`cost_center\`, and the user's key.
 
 ## Test runs
 
-- **Server (xUnit + WebApplicationFactory + DuckDB.NET):** ${counters ? `${counters[3]} of ${counters[1]} passed` : 'no trx file found'}
+- **Server (xUnit + WebApplicationFactory + DuckDB.NET):** ${counters ? `${counters[3]} of ${counters[1]} passed` : 'no current TRX report'}
 - **Browser (Playwright, ${browser}):** ${browserPassed} of ${tests.length} passed
 
 | Browser test | Result |

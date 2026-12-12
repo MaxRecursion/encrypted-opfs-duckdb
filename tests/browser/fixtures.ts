@@ -128,8 +128,8 @@ export async function saveMeasurement(name: string, data: unknown): Promise<void
 }
 
 /** Searches every file under `dir` for the patterns. Returns the matches by relative path. */
-export async function scanForPlaintext(dir: string, patterns: RegExp[]): Promise<{ files: number; bytes: number; hits: { file: string; pattern: string; sample: string }[] }> {
-    const result = { files: 0, bytes: 0, hits: [] as { file: string; pattern: string; sample: string }[] };
+export async function scanForPlaintext(dir: string, patterns: Record<string, RegExp>): Promise<{ files: number; bytes: number; hits: { file: string; pattern: string }[] }> {
+    const result = { files: 0, bytes: 0, hits: [] as { file: string; pattern: string }[] };
     async function walk(current: string): Promise<void> {
         for (const entry of await readdir(current, { withFileTypes: true })) {
             const full = path.join(current, entry.name);
@@ -139,9 +139,9 @@ export async function scanForPlaintext(dir: string, patterns: RegExp[]): Promise
             const text = (await readFile(full)).toString('latin1');
             result.files++;
             result.bytes += size;
-            for (const pattern of patterns) {
-                const m = text.match(pattern);
-                if (m) result.hits.push({ file: path.relative(dir, full), pattern: pattern.source, sample: m[0] });
+            // Store only the label. A match or its regular expression may contain a key.
+            for (const [label, pattern] of Object.entries(patterns)) {
+                if (pattern.test(text)) result.hits.push({ file: path.relative(dir, full), pattern: label });
             }
         }
     }

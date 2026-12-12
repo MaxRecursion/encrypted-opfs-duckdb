@@ -255,9 +255,9 @@ test.describe('encrypted Parquet in OPFS, decrypted by DuckDB-WASM', () => {
                 const url = new URL(input instanceof Request ? input.url : input, location.href);
                 if (url.pathname !== interruptedUrl) return originalFetch(input, init);
                 const response = new Response(new ReadableStream<Uint8Array>({
-                    start(controller) { controller.enqueue(new Uint8Array([1, 2, 3, 4])); },
+                    start(controller) { controller.enqueue(new TextEncoder().encode('PARE')); },
                     pull(controller) {
-                        // The old file is unregistered while the replacement is streaming.
+                        // Queue a read halfway through the replacement.
                         queuedTotals = totals();
                         controller.error(new Error('Transfer interrupted'));
                     },
@@ -286,6 +286,72 @@ test.describe('encrypted Parquet in OPFS, decrypted by DuckDB-WASM', () => {
         expect(result.afterFailure).toEqual(result.before);
         expect(result.afterRetry[0]).toBe(900_000);
         expect(result.bytes).toBe(result.size);
+        expect(profile.errors).toEqual([]);
+    });
+
+    test('a bad refresh preserves the encrypted file and its memory copy until a valid replacement arrives', async ({ profile }) => {
+        const page = await profile.open();
+        await signIn(page, 'alice');
+        await page.evaluate(async () => {
+            const glue = await import('/js/duckdbOpfs.js');
+            await glue.openLedger();
+            await glue.loadIntoMemory();
+        });
+
+        const refresh = (fileUrl: string) => page.evaluate(async url => {
+            const glue = await import('/js/duckdbOpfs.js');
+            return glue.refreshLedger({ fileUrl: url }).then(() => 'succeeded', (e: Error) => e.message);
+        }, fileUrl);
+
+        await page.route('**/truncated.parquet', route => route.fulfill({ body: 'PAREshort' }));
+        expect(await refresh('/truncated.parquet')).not.toBe('succeeded');
+        expect(await refresh('/api/testing/ledger-plain.parquet')).toContain('Expected an encrypted Parquet');
+        await signIn(page, 'bob'); // The session changed in another tab while this worker still has Alice's key.
+        expect(await refresh(OPEN.fileUrl)).toContain(AES_TAG);
+        await signIn(page, 'alice');
+
+        const state = await page.evaluate(async () => {
+            const glue = await import('/js/duckdbOpfs.js');
+            const root = await navigator.storage.getDirectory();
+            const names = [];
+            for await (const name of root.keys()) names.push(name);
+            const unchanged = await (await import('/js/demoTools.js')).sameAsDownload('ledger.parquet', 'api/ledger.parquet');
+            const before = await glue.query('SELECT (SELECT COUNT(*) FROM ledger), (SELECT COUNT(*) FROM ledger_memory)');
+
+            // Exercise the writable fallback on browsers where OPFS also offers move().
+            Object.defineProperty(FileSystemFileHandle.prototype, 'move', { value: undefined });
+            await glue.refreshLedger({ fileUrl: 'api/testing/ledger-changed.parquet' });
+            const after = await glue.query("SELECT (SELECT COUNT(*) FROM ledger), (SELECT COUNT(*) FROM duckdb_tables() WHERE table_name = 'ledger_memory')");
+            const remaining = [];
+            for await (const name of root.keys()) remaining.push(name);
+            return { names, unchanged, before: before.rows, after: after.rows, remaining };
+        });
+
+        expect(state.names).toEqual(['ledger.parquet']);
+        expect(state.unchanged).toBe(true);
+        expect(state.before).toEqual([[1_000_000, 1_000_000]]);
+        expect(state.after).toEqual([[900_000, 0]]);
+        expect(state.remaining).toEqual(['ledger.parquet']);
+        expect(profile.errors).toEqual([]);
+    });
+
+    test('a failed key check ends the previous session, releases its lock and allows a clean reopen', async ({ profile }) => {
+        const page = await profile.open();
+        await signIn(page, 'alice');
+        await page.route('**/invalid-key', route => route.fulfill({ body: '<html>Sign in</html>' }));
+        const result = await page.evaluate(async () => {
+            const glue = await import('/js/duckdbOpfs.js');
+            const options = { name: "user's.parquet", view: 'my ledger' };
+            const opened = await glue.openLedger(options);
+            await glue.loadIntoMemory({ view: options.view, table: 'my snapshot' });
+            const failed = await glue.openLedger({ ...options, keyUrl: 'invalid-key' })
+                .then(() => false, () => true);
+            const terminated = glue.getDb() === null;
+            const reopened = await glue.openLedger(options);
+            const rows = await glue.query('SELECT COUNT(*) FROM "my ledger"');
+            return { initial: opened.hit, failed, terminated, reopened: reopened.hit, rows: rows.rows };
+        });
+        expect(result).toEqual({ initial: false, failed: true, terminated: true, reopened: true, rows: [[1_000_000]] });
         expect(profile.errors).toEqual([]);
     });
 

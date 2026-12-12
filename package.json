@@ -9,6 +9,8 @@
     "node": ">=20"
   },
   "scripts": {
+    "prestart": "npm run build:duckdb",
+    "start": "dotnet run --project src/Server",
     "build:duckdb": "node scripts/build-duckdb.mjs",
     "test:browser": "playwright test -c tests/browser",
     "results": "node scripts/write-results.mjs"

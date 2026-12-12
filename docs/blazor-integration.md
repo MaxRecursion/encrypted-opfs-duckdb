@@ -1,6 +1,6 @@
 # Query encrypted Parquet in an existing Blazor app
 
-This walkthrough adds a page at `/local-ledger` to a .NET 10 app with an authenticated ASP.NET Core API. On the first visit, the browser downloads an encrypted ledger snapshot. On later visits it fetches the signed-in user's key and can query the copy already in its origin private file system (OPFS). Start with the synthetic ledger to verify the wiring, then connect your application's authorized export in step 6.
+This walkthrough adds a page at `/local-ledger` to a .NET 10 app with an authenticated ASP.NET Core API. On the first open, the browser downloads an encrypted ledger snapshot. On later visits it fetches the signed-in user's key and can query the copy already in its origin private file system (OPFS). Start with the synthetic ledger to verify the wiring, then connect your application's authorized export in step 6.
 
 ## 1. Choose the projects and authentication flow
 
@@ -12,7 +12,7 @@ This walkthrough adds a page at `/local-ledger` to a .NET 10 app with an authent
 
 For a Blazor Web App with per-page interactivity, give the page the same `@rendermode InteractiveWebAssembly` or `@rendermode InteractiveServer` directive as the neighboring interactive page. A globally interactive app inherits its render mode. Standalone WebAssembly needs no directive. The example runs its JavaScript when the user clicks a button, after the page becomes interactive. [Blazor render modes](https://learn.microsoft.com/en-us/aspnet/core/blazor/components/render-modes?view=aspnetcore-10.0)
 
-The example uses your existing same-origin sign-in cookie. Both API requests originate in JavaScript with `credentials: 'same-origin'`. If the app uses bearer tokens, adapt **both** fetches in the JS module to use the app's authenticated request mechanism, or route them through a same-origin, cookie-authenticated backend. A token handler registered on a .NET `HttpClient` only applies to requests made by that client. Serve the deployed app over HTTPS and use localhost for development. [OPFS in the browser](https://developer.mozilla.org/en-US/docs/Web/API/File_System_API/Origin_private_file_system)
+The example uses your existing same-origin sign-in cookie. Both API requests originate in JavaScript with `credentials: 'same-origin'`. If the app uses bearer tokens, adapt **both** fetches in the JS module to use the app's authenticated request mechanism, or route them through a same-origin, cookie-authenticated backend. A token handler registered on a .NET `HttpClient` only applies to requests made by that client. Serve the deployed app over HTTPS and use localhost for development. For a framework-dependent deployment, use the patched ASP.NET Core 10.0.16 runtime or a later 10.0 servicing release. [ASP.NET Core advisory](https://github.com/advisories/GHSA-rqwp-67g9-2w53) · [OPFS in the browser](https://developer.mozilla.org/en-US/docs/Web/API/File_System_API/Origin_private_file_system)
 
 ## 2. Install the browser assets
 
@@ -48,38 +48,26 @@ Copy these three server files into your server project. The snippets below retai
 | --- | --- |
 | [ParquetKeyEndpoints.cs](../src/Server/ParquetKeyEndpoints.cs) | Derives a key from a stable principal ID, maps the key endpoint and provides `WithNoStore()`. |
 | [Ledger.cs](../src/Server/Ledger.cs) | Builds the synthetic source and writes encrypted Parquet using DuckDB.NET. |
-| [LedgerExtracts.cs](../src/Server/LedgerExtracts.cs) | Reuses each user's encrypted extract across requests. |
+| [LedgerExtracts.cs](../src/Server/LedgerExtracts.cs) | Registers the sample services and routes and caches encrypted extracts. |
 
-Add `using EncryptedOpfs.Server;` and `using System.Security.Claims;` to your server's `Program.cs`. Before `builder.Build()`, register the key and a small fixture with a known count.
+Add `using EncryptedOpfs.Server;` to your server's `Program.cs`. Before `builder.Build()`, register the sample and set the fixture size for this walkthrough.
 
 ```csharp
-builder.Services.AddParquetKey(builder.Configuration);
-builder.Services.AddSingleton(_ => LedgerSource.Generate(rows: 10_000, seed: 42));
-builder.Services.AddSingleton<LedgerExtracts>();
+builder.Services.AddEncryptedLedger(builder.Configuration);
+builder.Services.Configure<LedgerOptions>(o => o.Rows = 10_000);
 ```
 
 ## 4. Map the authenticated endpoints
 
-Keep your host's authentication and authorization middleware enabled in that order. Add these mappings beside the host's other API routes and before `app.Run()`.
+Keep your host's authentication and authorization middleware enabled in that order. Add the mapping beside your other API routes and before `app.Run()`.
 
 ```csharp
-app.MapParquetKey();
-app.MapGet("/api/ledger.parquet", async (ClaimsPrincipal user, LedgerExtracts extracts) =>
-{
-    string? id = ParquetKeyEndpoints.GetStableUserId(user);
-    if (string.IsNullOrEmpty(id))
-        return Results.Forbid();
-
-    string path = await extracts.GetPathAsync(id);
-    return Results.File(File.OpenRead(path), "application/vnd.apache.parquet");
-})
-.RequireAuthorization()
-.WithNoStore();
+app.MapEncryptedLedger();
 ```
 
-The sample keeps one encrypted file per user and key version in the server's temporary directory until graceful shutdown. Size that storage for the users you expect to serve.
+The mapping requires sign-in for both `/api/parquet-key` and `/api/ledger.parquet`. If your app already has a `ReadLedger` policy, use `app.MapEncryptedLedger().RequireAuthorization("ReadLedger");` to apply it to both routes in one place. Adapt `GetStableUserId` to an immutable ID unique within the deployment, including tenant or issuer when needed. [Reference server wiring](../src/Server/Program.cs)
 
-The key endpoint returns base64 text for a 32-byte key. The file endpoint returns the matching encrypted bytes. Both use the authenticated principal. Adapt `GetStableUserId` to an immutable ID unique within the deployment, including tenant or issuer when needed. Apply the app's export authorization policy to **both** endpoints if signing in alone is insufficient. For example, replace each parameterless `RequireAuthorization()` in the mappings with `RequireAuthorization("ReadLedger")` for an existing policy of that name. [Reference server wiring](../src/Server/Program.cs)
+The server keeps one encrypted file per user and key version in its temporary directory until graceful shutdown. If a file goes missing, concurrent requests share one regeneration job.
 
 ## 5. Query from an interactive Razor page
 
@@ -108,13 +96,7 @@ Create `LocalLedger.razor` beside your other pages. Add the render directive fro
         {
             await using var db = await JS.InvokeAsync<IJSObjectReference>(
                 "import", Nav.ToAbsoluteUri("js/duckdbOpfs.js").AbsoluteUri);
-            var options = new
-            {
-                name = "ledger.parquet",
-                fileUrl = Nav.ToAbsoluteUri("api/ledger.parquet").AbsoluteUri,
-                keyUrl = Nav.ToAbsoluteUri("api/parquet-key").AbsoluteUri
-            };
-            var opened = await db.InvokeAsync<JsonElement>("openLedger", options);
+            var opened = await db.InvokeAsync<JsonElement>("openLedger");
             var result = await db.InvokeAsync<JsonElement>(
                 "query", "SELECT COUNT(*) AS entries FROM ledger");
             var entries = result.GetProperty("rows")[0][0].GetInt64();
@@ -133,6 +115,8 @@ Create `LocalLedger.razor` beside your other pages. Add the render directive fro
 }
 ```
 
+The defaults use `ledger.parquet` in OPFS, the `ledger` view and the API paths in step 4 relative to the app's base URL. If you use custom routes, pass an options object to `openLedger`, for example `new { name = "sales.parquet", view = "sales", fileUrl = "api/sales.parquet", keyUrl = "api/sales-key" }`. Pass the same options to `refreshLedger` and use your view name in queries.
+
 Query `ledger` directly for occasional reads. Push projections, aggregates and limits into SQL to keep the interop result small. `query` returns `{ columns, rows, ms }` with one array per row. Cast exact decimal results such as `SUM(amount)` to `VARCHAR` in SQL when returning them to .NET. [Module implementation](../src/Client/wwwroot/js/duckdbOpfs.js) · [Blazor JS modules](https://learn.microsoft.com/en-us/aspnet/core/blazor/javascript-interoperability/location-of-javascript?view=aspnetcore-10.0#javascript-isolation-in-javascript-modules)
 
 ## 6. Connect your data and refresh policy
@@ -141,18 +125,21 @@ The fixture gives every signed-in user the same fabricated 10,000 rows under a d
 
 For example, call your existing authorized ledger query for the principal, append its rows to a table in a fresh in-memory DuckDB connection, and have `WriteEncrypted` run `COPY (SELECT ... FROM ledger) TO ...` on that connection. Reuse the method's key validation, `PRAGMA add_parquet_key`, quoted server-generated path and `ENCRYPTION_CONFIG`. Match your UI's SQL to the columns you export. [Encrypted writer and appender example](../src/Server/Ledger.cs)
 
-Include the data or permissions revision in the server cache identity when those inputs can change. Make that revision available to the signed-in page, for example in existing authenticated bootstrap metadata. A readable local file can be stale. When the revision changes, make the server serve the new snapshot, open the session to install the key, and refresh before displaying results. If a permission change must also prevent the next session from opening the old file, change the key derivation version at both endpoints. Users can retain data and keys they already received.
+Include the data or permissions revision in the server cache identity when those inputs can change. Make that revision available to the signed-in page, for example in existing authenticated bootstrap metadata. A readable local file can be stale. When the revision changes, have the server serve the new snapshot. If the open reused a cached file, refresh it before displaying results. If a permission change must also prevent the next session from opening the old file, change the key derivation version at both endpoints. Users can retain data and keys they already received.
 
 ```csharp
-// With db and options from step 5, after openLedger:
-await db.InvokeVoidAsync("refreshLedger", options);
+// Insert between openLedger and query in step 5 when the cached revision is stale.
+if (opened.GetProperty("hit").GetBoolean())
+    await db.InvokeVoidAsync("refreshLedger");
 ```
 
-For repeated scans, call `await db.InvokeVoidAsync("loadIntoMemory");` after opening and query `ledger_memory`. This costs a full read and keeps a plaintext copy in worker memory. On refresh, drop the old table with `dropMemoryTable`, call `refreshLedger`, then call `loadIntoMemory` again if the page still needs it. The module handles the release and reacquisition of the OPFS file lock during refresh.
+For repeated scans, call `await db.InvokeVoidAsync("loadIntoMemory");` after opening and query `ledger_memory`. This costs a full read and keeps a plaintext copy in worker memory. Opening a ledger or successfully refreshing it clears the module's in-memory copies. Call `loadIntoMemory` again to rebuild them if needed.
+
+During refresh the browser stages the new download in OPFS and DuckDB checks its encrypted footer before replacing the current file. A failed transfer or invalid footer leaves the previous file and its in-memory copy available. Report the failure so users know the data may be out of date. Each data page is checked when read.
 
 ## 7. End the worker session when the identity changes
 
-In the app's existing sign-out or account-switch handler, finish pending ledger work, clear displayed results, and run this before changing the identity. Inject the same `JS` and `Nav` services as the page. Run the app's usual sign-out action afterward.
+In the app's existing sign-out or account-switch handler, stop accepting new queries and clear displayed results. Inject the same `JS` and `Nav` services as the page. Call `terminate` to cancel pending downloads and shut down the worker. Make sure your server sign-out action runs even if the JS import fails. [Demo sign-out handler](../src/Client/Pages/Home.razor)
 
 ```csharp
 await using var db = await JS.InvokeAsync<IJSObjectReference>(

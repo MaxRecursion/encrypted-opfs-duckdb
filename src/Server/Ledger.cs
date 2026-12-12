@@ -5,8 +5,8 @@
 // from a fixed seed. The rows are the same as in the Web Crypto proof of concept (same generator,
 // same seed); only the Parquet writer differs, so the file sizes differ.
 
+using System.Buffers.Text;
 using System.Globalization;
-using System.Text.RegularExpressions;
 using DuckDB.NET.Data;
 
 namespace EncryptedOpfs.Server;
@@ -36,13 +36,18 @@ public sealed record LedgerGroupTotal(string Key, long Entries, string Total);
 /// The plaintext ledger as a Parquet file in a private temporary folder of the server, deleted on shutdown.
 /// In a real app this is your database; here it is the source the encrypted extracts are written from.
 /// </summary>
-public sealed partial class LedgerSource : IDisposable
+public sealed class LedgerSource : IDisposable
 {
     /// <summary>The name the footer key is added under, inside a DuckDB instance that lives for one job.</summary>
     private const string KeyName = "k";
 
     private static readonly string[] Currencies = ["USD", "EUR", "GBP", "INR", "JPY", "CHF"];
     private static readonly int[] CurrencyWeights = [40, 25, 15, 10, 5, 5];
+    // Reuse the same identifiers across rows instead of formatting two strings for each entry.
+    private static readonly string[] Accounts = Enumerable.Range(1, 2000)
+        .Select(id => string.Create(CultureInfo.InvariantCulture, $"ACC-{id:D5}")).ToArray();
+    private static readonly string[] CostCenters = Enumerable.Range(100, 40)
+        .Select(id => string.Create(CultureInfo.InvariantCulture, $"CC-{id}")).ToArray();
 
     private readonly string _dir;
 
@@ -56,7 +61,7 @@ public sealed partial class LedgerSource : IDisposable
     public string PlainPath { get; }
     public LedgerSummary Summary { get; }
 
-    /// <summary>The plaintext Parquet file. Only for the test-only control endpoint and the tests.</summary>
+    /// <summary>The plaintext Parquet file for the server-side test control.</summary>
     public byte[] ReadPlainBytes() => File.ReadAllBytes(PlainPath);
 
     /// <summary>A fresh path in the server's private temporary folder.</summary>
@@ -69,7 +74,7 @@ public sealed partial class LedgerSource : IDisposable
     /// <param name="withoutEveryTenthRow">Tests only: a changed extract (900,000 of 1,000,000 rows) for the refresh test.</param>
     public void WriteEncrypted(string path, string base64Key, bool withoutEveryTenthRow = false)
     {
-        if (!Base64Key().IsMatch(base64Key))
+        if (base64Key.Length != 44 || !Base64.IsValid(base64Key, out int bytes) || bytes != 32)
             throw new ArgumentException("The key must be base64 of 32 bytes.", nameof(base64Key));
 
         // A fresh in-memory DuckDB database for each job: PRAGMA add_parquet_key stores the key in the
@@ -93,6 +98,19 @@ public sealed partial class LedgerSource : IDisposable
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(rows);
 
         string dir = Directory.CreateTempSubdirectory("encrypted-opfs-duckdb-").FullName;
+        try
+        {
+            return GenerateInDirectory(dir, rows, seed);
+        }
+        catch
+        {
+            DeleteDirectory(dir);
+            throw;
+        }
+    }
+
+    private static LedgerSource GenerateInDirectory(string dir, int rows, int seed)
+    {
         string plainPath = Path.Combine(dir, "ledger-plain.parquet");
 
         var random = new Random(seed);
@@ -117,8 +135,8 @@ public sealed partial class LedgerSource : IDisposable
 
                     // Skewed towards low account numbers so the "top 10 accounts" query has a clear answer.
                     double u = random.NextDouble();
-                    string account = string.Create(CultureInfo.InvariantCulture, $"ACC-{(int)(u * u * 2000) + 1:D5}");
-                    string costCenter = string.Create(CultureInfo.InvariantCulture, $"CC-{random.Next(100, 140)}");
+                    string account = Accounts[(int)(u * u * Accounts.Length)];
+                    string costCenter = CostCenters[random.Next(CostCenters.Length)];
                     string currency = PickCurrency(random);
 
                     // Mostly debits, some credits, in cents so the value is exact.
@@ -162,9 +180,11 @@ public sealed partial class LedgerSource : IDisposable
         return new LedgerSource(dir, plainPath, summary);
     }
 
-    public void Dispose()
+    public void Dispose() => DeleteDirectory(_dir);
+
+    private static void DeleteDirectory(string dir)
     {
-        try { Directory.Delete(_dir, recursive: true); }
+        try { Directory.Delete(dir, recursive: true); }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
     }
@@ -207,8 +227,4 @@ public sealed partial class LedgerSource : IDisposable
     }
 
     private static string Format(decimal value) => value.ToString("0.00", CultureInfo.InvariantCulture);
-
-    /// <summary>Base64 of exactly 32 bytes: nothing else may go into the SQL text.</summary>
-    [GeneratedRegex("^[A-Za-z0-9+/]{43}=$")]
-    private static partial Regex Base64Key();
 }

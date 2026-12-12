@@ -4,7 +4,7 @@ import path from 'node:path';
 import { baseURL, measurementsDir, repoRoot } from './env';
 
 // A fresh MasterSecret for this run only: nothing secret is ever committed.
-const masterSecret = process.env.ParquetKey__MasterSecret ?? randomBytes(32).toString('base64');
+const masterSecret = randomBytes(32).toString('base64');
 const publishDir = path.join(repoRoot, 'artifacts', 'server');
 
 export default defineConfig({

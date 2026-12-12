@@ -44,7 +44,9 @@ sequenceDiagram
     else no file, another user's file, or a rotated key
         JS->>API: GET /api/ledger.parquet (no-store)
         API-->>JS: the user's encrypted file (encrypted once, then cached)
-        JS->>OPFS: write the bytes as they arrived
+        JS->>OPFS: stream into a temporary file
+        JS->>DB: verify the encrypted footer
+        JS->>OPFS: replace the cached extract
         JS->>DB: registerFileHandle(BROWSER_FSACCESS) + CREATE VIEW ledger
     end
     UI->>DB: SELECT … FROM ledger (decrypts the pages it reads)
@@ -62,9 +64,10 @@ sequenceDiagram
    AES-GCM. The server keeps the encrypted file in its private temporary directory and streams it on
    subsequent requests. Concurrent requests for the same user and key version share the encryption job.
    ([Ledger.cs](src/Server/Ledger.cs), [LedgerExtracts.cs](src/Server/LedgerExtracts.cs))
-3. **The browser streams the response into OPFS.** The first load pipes the encrypted response body directly
-   to an OPFS writable stream. This avoids allocating a file-sized JavaScript buffer. On a cache hit, the
-   browser reuses the local extract and fetches a fresh key. The demo starts DuckDB when the user first chooses **Load data**.
+3. **The browser streams the response into OPFS.** The demo starts DuckDB on **Load data**.
+   On a cache hit, the browser fetches a fresh key and reuses the local extract. A download goes to a
+   temporary OPFS file with a check for the encrypted Parquet signature (`PARE`). DuckDB authenticates
+   its footer before the app replaces the cached file. Data pages are checked as each query reads them.
 4. **DuckDB decrypts while it queries.** The file is registered with
    `registerFileHandle(name, handle, DuckDBDataProtocol.BROWSER_FSACCESS, true)`, the key is added with
    `PRAGMA add_parquet_key`, and a view keeps app SQL at `FROM ledger`:
@@ -72,7 +75,7 @@ sequenceDiagram
    ([duckdbOpfs.js](src/Client/wwwroot/js/duckdbOpfs.js))
 5. **Two query modes.** *In place* queries the view: every query decrypts the pages it reads, in
    WebAssembly. *Load into memory once* runs `CREATE TABLE AS` from the view: one decryption, then queries
-   read DuckDB's in-memory table, which holds the plaintext until sign-out.
+   read DuckDB's in-memory table. Reopening, refreshing successfully or signing out clears that copy.
 6. **Another user's file, or a rotated key, is a download.** Creating the view reads the footer, so a key
    that doesn't fit fails right there with "Computed AES tag differs from read AES tag", and the app
    downloads this user's own file.
@@ -84,7 +87,7 @@ sequenceDiagram
 | [src/Server](src/Server) | ASP.NET Core Minimal API (.NET 10). Hosts the client, serves the key, the demo sign-in and each user's encrypted extract |
 | [src/Server/ParquetKeyEndpoints.cs](src/Server/ParquetKeyEndpoints.cs) | Per-user key (HKDF-SHA256) as base64 text, and `.WithNoStore()` |
 | [src/Server/Ledger.cs](src/Server/Ledger.cs) | Synthetic ledger (1,000,000 rows by default), written and encrypted with DuckDB.NET |
-| [src/Server/LedgerExtracts.cs](src/Server/LedgerExtracts.cs) | Each user's encrypted extract, encrypted once per user and key version |
+| [src/Server/LedgerExtracts.cs](src/Server/LedgerExtracts.cs) | `AddEncryptedLedger` and `MapEncryptedLedger`, plus the per-user file cache |
 | [src/Server/DemoAuth.cs](src/Server/DemoAuth.cs) | **DEMO ONLY** sign-in: two fake users (alice, bob), a signed cookie and a small `AuthenticationHandler` |
 | [src/Client](src/Client) | Blazor WebAssembly app (.NET 10) with one demo page |
 | [src/Client/wwwroot/js/duckdbOpfs.js](src/Client/wwwroot/js/duckdbOpfs.js) | The integration: download, write to OPFS, register, add the key, create the view; refresh; load once; terminate |
@@ -101,8 +104,9 @@ and totals are the same; only the Parquet writer differs. Set `Ledger:Rows` to c
 ## Three things to know
 
 - **The registered file is locked.** While DuckDB has the OPFS file registered, it holds a sync access
-  handle on it, and writing to it fails with `NoModificationAllowedError`. Reading still works. To refresh:
-  `dropFile`, overwrite, register again (`refreshLedger()`).
+  handle on it. `refreshLedger()` releases that lock after checking the incoming file, then replaces
+  and registers the extract. A broken transfer or invalid footer leaves the previous ledger usable.
+  Keep enough OPFS space for the old file and its replacement during a refresh.
 - **The key lives in the DuckDB instance until it is terminated.** Every connection of the instance can use
   it, and closing a connection doesn't remove it. `db.terminate()` does, so the demo calls it on sign-out; a
   new instance reports `No key with name "ledger_key" exists`.
@@ -154,7 +158,7 @@ Both keep only ciphertext in OPFS, derive the same kind of per-user key on the s
 | Server work | Derives keys and serves the plain Parquet file | Derives keys and encrypts each user's file: 48 ms per 1,000,000 rows here, once per user and key version |
 | Client code | `opfsCrypto.js` (AES-GCM, its own `OPE1` file format, IVs) and a C# key service | No crypto: download, write, register, `PRAGMA add_parquet_key`, a view |
 | Tamper detection | The whole file, at load: any change fails AES-GCM, and the file is deleted and downloaded again | Per page, at query time: only queries that read a damaged page fail; the others keep working |
-| Refresh steps | Encrypt and overwrite, then `registerFileBuffer` under the same name. Nothing is locked | `dropFile`, overwrite, register again: the registered file is locked |
+| Refresh steps | Encrypt and overwrite, then `registerFileBuffer` under the same name. Nothing is locked | Stream and verify the replacement, release the old file lock, replace and register |
 
 The Web Crypto version is the better fit when queries run often and the file fits in memory. This one fits
 when the client should hold no crypto code, the server can encrypt each user's file, and queries touch a few
@@ -168,12 +172,11 @@ Prerequisites: [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) 
 git clone https://github.com/MaxRecursion/encrypted-opfs-duckdb.git
 cd encrypted-opfs-duckdb
 npm ci
-npm run build:duckdb
 dotnet user-secrets set "ParquetKey:MasterSecret" "$(openssl rand -base64 32)" --project src/Server
-dotnet run --project src/Server
+npm start
 ```
 
-Then open http://localhost:5091.
+Open http://localhost:5091. For later runs, `npm start` builds the browser assets and starts the server. Set the development secret once so the browser can reuse its encrypted extract across restarts.
 
 - `npm run build:duckdb` bundles `@duckdb/duckdb-wasm` 1.33.1-dev57.0 (DuckDB 1.5.4) with esbuild into
   `src/Client/wwwroot/lib/duckdb`, copies the worker and the `.wasm` file next to it, and downloads the
@@ -190,6 +193,7 @@ Then open http://localhost:5091.
 
 ```bash
 dotnet test tests/Server.Tests
+npm run build:duckdb
 npx playwright install chromium
 npm run test:browser
 ```
@@ -201,14 +205,14 @@ behind. Two test-only endpoints, off by default, serve a plaintext control file 
 
 | Suite | Checks |
 |---|---|
-| Server (28) | The key endpoint: 401 without sign-in; base64 text of 32 bytes with `no-store`; the same key for the same user; different keys for different users; a `Version` bump changes the key; the key equals an independent HKDF-SHA256 (checked against the RFC 5869 vectors); forged cookies and unknown users rejected; startup fails without a secret. The extract: `PARE` at both ends and no readable text; alice's file read with alice's key matches the plaintext file and the totals row for row; bob's key fails with the AES tag error; no key fails; cached per user; a version bump gives a file the old key can't read; the job's key is gone with its database; a key that isn't base64 never reaches the SQL; parquet is built into the server's DuckDB; `no-store` everywhere; test endpoints off by default. Server encryption timings |
-| Glue (13) | Written to OPFS byte for byte; every query matches a plaintext control; `registerOPFSFileName`; no key: nothing readable, not even the schema; bob's key on alice's file; a flipped bit breaks only the damaged column; the lock and the refresh, on two connections; interrupted transfers and retries; keys shared by connections and dropped by `terminate()`; key validation and no key in the console; DuckDB-WASM won't write encrypted Parquet; no per-column keys; a restarted browser opens the file from OPFS |
+| Server (30) | Authentication and shared policies, key derivation and rotation, encrypted data and totals, concurrent requests, recovery of missing files, server timings |
+| Browser integration (15) | OPFS byte equality, query results, key isolation, locks, interrupted and invalid downloads, memory copy invalidation, cancellation, clean retries and browser restart |
 | Disk (2) | No plaintext and no key anywhere in the profile after a load, both query modes and a reload, with a positive control |
 | Performance (1) | In place, loaded once, a plain OPFS file and a plain buffer; one column against all; median of 3 |
-| End to end (1) | The demo page: download, reopen, both query modes, what's on disk, tamper, refresh, switch user, sign out, and no request to another origin |
+| End to end (2) | The demo page: download, reopen, both query modes, what's on disk, tamper, refresh, switch user, sign out during a stalled download, and same-origin requests |
 
 CI runs the build, the server tests and the browser tests on `ubuntu-latest`
-([ci.yml](.github/workflows/ci.yml)) and puts that run's measurements in the job summary.
+([ci.yml](.github/workflows/ci.yml)) and includes the run's measurements in the job summary and downloaded test report.
 
 ## Results
 
